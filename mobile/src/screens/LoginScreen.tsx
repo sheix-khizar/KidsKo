@@ -372,129 +372,129 @@ export default function LoginScreen({ onLoggedIn, onGoToRegister, sessionNote }:
             showsVerticalScrollIndicator={false}
           >
             <View style={styles.modalCard}>
-            <View style={styles.modalHeader}>
-              <Text style={styles.modalTitle}>Reset Password 🔑</Text>
-              <Pressable
-                onPress={() => setShowForgotModal(false)}
-                style={styles.modalCloseBtn}
-                accessibilityLabel="Close"
-              >
-                <AppIcon name="close" size={16} color={colors.subtext} strokeWidth={2.4} />
-              </Pressable>
-            </View>
-
-            {forgotSuccess ? (
-              <View style={styles.forgotSuccessBox}>
-                <Text style={styles.forgotSuccessText}>🎉 {forgotSuccess}</Text>
-              </View>
-            ) : forgotStep === 'email' ? (
-              <View>
-                <Text style={styles.modalDescription}>
-                  Enter the email address registered with your Kidsko account. We'll send you a 6-digit recovery code.
-                </Text>
-
-                <View style={styles.modalField}>
-                  <Text style={styles.fieldLabel}>Parent Email</Text>
-                  <View style={styles.inputContainer}>
-                    <TextInput
-                      style={styles.input}
-                      placeholder="you@gmail.com"
-                      placeholderTextColor={colors.subtext}
-                      autoCapitalize="none"
-                      keyboardType="email-address"
-                      value={forgotEmail}
-                      onChangeText={setForgotEmail}
-                    />
-                  </View>
-                </View>
-
-                {forgotError && (
-                  <View style={styles.errorContainer}>
-                    <Text style={styles.errorText}>{forgotError}</Text>
-                  </View>
-                )}
-
-                <Button
-                  title="Send Recovery Code ✉️"
-                  onPress={handleSendForgotCode}
-                  loading={forgotLoading}
-                  variant="primary"
-                />
-              </View>
-            ) : (
-              <View>
-                <Text style={styles.modalDescription}>
-                  We sent a verification code to{' '}
-                  <Text style={{ fontFamily: fontFamilies.bold, color: colors.text }}>
-                    {forgotEmail}
-                  </Text>
-                  . Check your inbox or spam folder, then enter the code and your new password below.
-                </Text>
-
-                <View style={styles.modalField}>
-                  <Text style={styles.fieldLabel}>Verification Code</Text>
-                  <View style={styles.inputContainer}>
-                    <TextInput
-                      style={[styles.input, { letterSpacing: 3, fontFamily: fontFamilies.bold }]}
-                      placeholder="12345678"
-                      placeholderTextColor={colors.subtext}
-                      keyboardType="number-pad"
-                      maxLength={8}
-                      value={forgotOtp}
-                      onChangeText={setForgotOtp}
-                    />
-                  </View>
-                  <View style={{ flexDirection: 'row', justifyContent: 'flex-end', marginTop: 6 }}>
-                    {forgotResendTimer > 0 ? (
-                      <Text style={{ fontSize: 12, color: colors.subtext, fontFamily: fontFamilies.semiBold }}>
-                        Resend code in {forgotResendTimer}s
-                      </Text>
-                    ) : (
-                      <Pressable onPress={handleSendForgotCode} disabled={forgotLoading}>
-                        <Text style={{ fontSize: 12, color: colors.coral, fontFamily: fontFamilies.bold }}>
-                          Resend Code
-                        </Text>
-                      </Pressable>
-                    )}
-                  </View>
-                </View>
-
-                <View style={styles.modalField}>
-                  <Text style={styles.fieldLabel}>New Password (Min 8 chars)</Text>
-                  <View style={styles.inputContainer}>
-                    <TextInput
-                      style={styles.input}
-                      placeholder="At least 8 characters"
-                      placeholderTextColor={colors.subtext}
-                      secureTextEntry
-                      value={forgotNewPassword}
-                      onChangeText={setForgotNewPassword}
-                    />
-                  </View>
-                </View>
-
-                {forgotError && (
-                  <View style={styles.errorContainer}>
-                    <Text style={styles.errorText}>{forgotError}</Text>
-                  </View>
-                )}
-
-                <Button
-                  title="Reset Password & Sign In 🔐"
-                  onPress={handleResetPassword}
-                  loading={forgotLoading}
-                  variant="primary"
-                />
-
+              <View style={styles.modalHeader}>
+                <Text style={styles.modalTitle}>Reset Password 🔑</Text>
                 <Pressable
-                  onPress={() => setForgotStep('email')}
-                  style={{ marginTop: 14, alignItems: 'center', flexDirection: 'row', justifyContent: 'center', gap: 6 }}
+                  onPress={() => setShowForgotModal(false)}
+                  style={styles.modalCloseBtn}
+                  accessibilityLabel="Close"
                 >
-                  <AppIcon name="arrowLeft" size={14} color={colors.coral} strokeWidth={2.4} />
-                  <Text style={styles.forgotBackLink}>Change email</Text>
+                  <AppIcon name="close" size={16} color={colors.subtext} strokeWidth={2.4} />
                 </Pressable>
               </View>
-            )}
+
+              {forgotSuccess ? (
+                <View style={styles.forgotSuccessBox}>
+                  <Text style={styles.forgotSuccessText}>🎉 {forgotSuccess}</Text>
+                </View>
+              ) : forgotStep === 'email' ? (
+                <View>
+                  <Text style={styles.modalDescription}>
+                    Enter the email address registered with your Kidsko account. We'll send you a 6-digit recovery code.
+                  </Text>
+
+                  <View style={styles.modalField}>
+                    <Text style={styles.fieldLabel}>Parent Email</Text>
+                    <View style={styles.inputContainer}>
+                      <TextInput
+                        style={styles.input}
+                        placeholder="you@gmail.com"
+                        placeholderTextColor={colors.subtext}
+                        autoCapitalize="none"
+                        keyboardType="email-address"
+                        value={forgotEmail}
+                        onChangeText={setForgotEmail}
+                      />
+                    </View>
+                  </View>
+
+                  {forgotError && (
+                    <View style={styles.errorContainer}>
+                      <Text style={styles.errorText}>{forgotError}</Text>
+                    </View>
+                  )}
+
+                  <Button
+                    title="Send Recovery Code ✉️"
+                    onPress={handleSendForgotCode}
+                    loading={forgotLoading}
+                    variant="primary"
+                  />
+                </View>
+              ) : (
+                <View>
+                  <Text style={styles.modalDescription}>
+                    We sent a verification code to{' '}
+                    <Text style={{ fontFamily: fontFamilies.bold, color: colors.text }}>
+                      {forgotEmail}
+                    </Text>
+                    . Check your inbox or spam folder, then enter the code and your new password below.
+                  </Text>
+
+                  <View style={styles.modalField}>
+                    <Text style={styles.fieldLabel}>Verification Code</Text>
+                    <View style={styles.inputContainer}>
+                      <TextInput
+                        style={[styles.input, { letterSpacing: 3, fontFamily: fontFamilies.bold }]}
+                        placeholder="12345678"
+                        placeholderTextColor={colors.subtext}
+                        keyboardType="number-pad"
+                        maxLength={8}
+                        value={forgotOtp}
+                        onChangeText={setForgotOtp}
+                      />
+                    </View>
+                    <View style={{ flexDirection: 'row', justifyContent: 'flex-end', marginTop: 6 }}>
+                      {forgotResendTimer > 0 ? (
+                        <Text style={{ fontSize: 12, color: colors.subtext, fontFamily: fontFamilies.semiBold }}>
+                          Resend code in {forgotResendTimer}s
+                        </Text>
+                      ) : (
+                        <Pressable onPress={handleSendForgotCode} disabled={forgotLoading}>
+                          <Text style={{ fontSize: 12, color: colors.coral, fontFamily: fontFamilies.bold }}>
+                            Resend Code
+                          </Text>
+                        </Pressable>
+                      )}
+                    </View>
+                  </View>
+
+                  <View style={styles.modalField}>
+                    <Text style={styles.fieldLabel}>New Password (Min 8 chars)</Text>
+                    <View style={styles.inputContainer}>
+                      <TextInput
+                        style={styles.input}
+                        placeholder="At least 8 characters"
+                        placeholderTextColor={colors.subtext}
+                        secureTextEntry
+                        value={forgotNewPassword}
+                        onChangeText={setForgotNewPassword}
+                      />
+                    </View>
+                  </View>
+
+                  {forgotError && (
+                    <View style={styles.errorContainer}>
+                      <Text style={styles.errorText}>{forgotError}</Text>
+                    </View>
+                  )}
+
+                  <Button
+                    title="Reset Password & Sign In 🔐"
+                    onPress={handleResetPassword}
+                    loading={forgotLoading}
+                    variant="primary"
+                  />
+
+                  <Pressable
+                    onPress={() => setForgotStep('email')}
+                    style={{ marginTop: 14, alignItems: 'center', flexDirection: 'row', justifyContent: 'center', gap: 6 }}
+                  >
+                    <AppIcon name="arrowLeft" size={14} color={colors.coral} strokeWidth={2.4} />
+                    <Text style={styles.forgotBackLink}>Change email</Text>
+                  </Pressable>
+                </View>
+              )}
             </View>
           </ScrollView>
         </KeyboardAwareView>

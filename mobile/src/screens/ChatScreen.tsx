@@ -96,9 +96,9 @@ export default function ChatScreen({
   const [messages, setMessages] = useState<Message[]>(
     initialExplanation
       ? [
-          { role: 'user', content: '📸 [Homework worksheet photo]' },
-          { role: 'assistant', content: initialExplanation },
-        ]
+        { role: 'user', content: '📸 [Homework worksheet photo]' },
+        { role: 'assistant', content: initialExplanation },
+      ]
       : []
   );
   const [input, setInput] = useState('');
@@ -145,7 +145,7 @@ export default function ChatScreen({
           setLastThread(res.threads[0]);
         }
       })
-      .catch(() => {});
+      .catch(() => { });
     return () => {
       isMounted = false;
     };
@@ -180,7 +180,7 @@ export default function ChatScreen({
               setLastThread(res.threads.find((t) => t.id === result.threadId) || res.threads[0]);
             }
           })
-          .catch(() => {});
+          .catch(() => { });
       })
       .catch((err: any) => {
         if (err.status === 429) {
@@ -615,8 +615,8 @@ export default function ChatScreen({
             listening
               ? 'Listening... Speak now!'
               : previewImage
-              ? 'Ask a question about this photo...'
-              : 'Ask Kidsko anything...'
+                ? 'Ask a question about this photo...'
+                : 'Ask Kidsko anything...'
           }
           placeholderTextColor={colors.subtext}
           value={input}

@@ -58,7 +58,7 @@ export async function getCurrentUserEmail(): Promise<string | null> {
         return data.email;
       }
     }
-  } catch {}
+  } catch { }
   return null;
 }
 
@@ -81,10 +81,10 @@ export async function clearToken() {
   await SecureStore.deleteItemAsync(EMAIL_KEY);
   try {
     await SecureStore.deleteItemAsync('kidsko_custom_api_url');
-  } catch {}
+  } catch { }
   try {
     await clearPin();
-  } catch {}
+  } catch { }
 }
 
 // In-flight refresh deduplication lock
@@ -173,10 +173,10 @@ export async function fetchWithTimeout(
           const fallbackRes = await fetch(fallbackUrl, options);
           if (fallbackRes.ok) {
             // Persist the working host immediately so subsequent calls don't stall
-            setCustomApiUrl('http://10.0.2.2:3003').catch(() => {});
+            setCustomApiUrl('http://10.0.2.2:3003').catch(() => { });
           }
           return fallbackRes;
-        } catch {}
+        } catch { }
       }
     }
     if (err?.name === 'AbortError' || err?.message?.includes('aborted')) {

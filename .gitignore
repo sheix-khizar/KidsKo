@@ -24,6 +24,7 @@ mobile/.expo/
 
 # Logs
 *.log
+!agents.log
 npm-debug.log*
 
 # Test media artifacts
