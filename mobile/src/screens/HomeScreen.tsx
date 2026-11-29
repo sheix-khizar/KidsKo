@@ -1,213 +1,588 @@
-import { useState, useEffect } from 'react';
-import { View, Text, TextInput, Pressable, StyleSheet, FlatList, ActivityIndicator } from 'react-native';
-import { createStudent, getStudents, clearToken, getSavedUserId } from '../services/api';
-import { configureBilling } from '../services/billing';
-import ParentalGate from '../components/ParentalGate';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
+import {
+  View,
+  Text,
+  StyleSheet,
+  ScrollView,
+  Pressable,
+  Animated,
+  Easing,
+  Platform,
+} from 'react-native';
+import * as SecureStore from 'expo-secure-store';
+import { useSafeAreaInsets } from '../ui/safeArea';
+import { colors, radii, typography, fontFamilies, shadows, gradients } from '../theme';
+import { AskieCompanion } from '../ui/AskieCompanion';
+import { AskieEmoji } from '../ui/AskieEmoji';
+import { triggerAskieReaction } from '../ui/AskieReactions';
+import { FadeSlideIn, PressScale, Bounce } from '../ui/motion';
+import { getStudentActivity } from '../services/api';
+import { getAvatarOption } from '../utils/avatars';
+import { vibrateTap } from '../utils/feedback';
+import { Student } from './MainShellScreen';
 
-type Student = { id: string; student_name: string };
-
-type Props = {
-  onLoggedOut: () => void;
-  onSelectStudent: (student: Student) => void;
-  onOpenTranscript: (student: Student) => void;
-  onOpenVoiceCall: (student: Student) => void;
+type HomeScreenProps = {
+  student: Student;
+  onStartVoice: () => void;
+  onStartCamera: () => void;
+  onSelectTopic: (prompt: string) => void;
+  onOpenProfile?: () => void;
+  refreshKey?: number;
 };
 
-export default function HomeScreen({ onLoggedOut, onSelectStudent, onOpenTranscript, onOpenVoiceCall }: Props) {
-  const [students, setStudents] = useState<Student[]>([]);
-  const [newName, setNewName] = useState('');
-  const [loading, setLoading] = useState(true);
-  const [adding, setAdding] = useState(false);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [gateVisible, setGateVisible] = useState(false);
-  const [gateAction, setGateAction] = useState<'logout' | 'transcript' | null>(null);
-  const [targetStudent, setTargetStudent] = useState<Student | null>(null);
+const HERO_MESSAGES = [
+  'Ready to learn, {name}? 🎉',
+  'Ask me anything in the world! ✨',
+  'Tap me, I love saying hello! 🤸',
+  'What cool thing shall we explore? 🚀',
+  'You are doing awesome today! ⭐',
+];
 
-  const loadStudents = async () => {
+const TOPICS = [
+  {
+    key: 'science',
+    icon: '🔬',
+    title: 'Science',
+    desc: 'Why do plants need sun?',
+    prompt: 'Why do plants need sunlight?',
+    bg: '#FFE8E8',
+    border: '#FFA8A8',
+  },
+  {
+    key: 'maths',
+    icon: '🔢',
+    title: 'Maths',
+    desc: 'What is a fraction?',
+    prompt: 'Can you explain what a fraction is?',
+    bg: '#FFF1DC',
+    border: '#FFD08A',
+  },
+  {
+    key: 'animals',
+    icon: '🦁',
+    title: 'Animals',
+    desc: 'Who sleeps the most?',
+    prompt: 'Which animal sleeps the most?',
+    bg: '#E6F8EA',
+    border: '#A8E6B8',
+  },
+  {
+    key: 'space',
+    icon: '🚀',
+    title: 'Space',
+    desc: 'Why does Moon change?',
+    prompt: 'Why does the Moon change shape?',
+    bg: '#EEE8FF',
+    border: '#C9B8FF',
+  },
+];
+
+export default function HomeScreen({
+  student,
+  onStartVoice,
+  onStartCamera,
+  onSelectTopic,
+  onOpenProfile,
+  refreshKey = 0,
+}: HomeScreenProps) {
+  const insets = useSafeAreaInsets();
+  const firstName = student.student_name ? student.student_name.split(' ')[0] : 'Learner';
+  const avatarOption = getAvatarOption(student.avatar);
+
+  // Gamification state (dynamic, real learning analytics)
+  const [streak, setStreak] = useState(0);
+  const [stars, setStars] = useState(0);
+  const [goalQuestions, setGoalQuestions] = useState(0);
+  const goalTotal = 5;
+
+  // Load real student learning analytics and persistent stars
+  const loadStudentStats = useCallback(async () => {
     try {
-      const data = await getStudents();
-      setStudents(data);
-    } catch (err: any) {
-      setErrorMsg(err.message);
-    } finally {
-      setLoading(false);
+      const [activity, savedStarsStr] = await Promise.all([
+        getStudentActivity(student.id).catch(() => null),
+        SecureStore.getItemAsync(`@kidsko_stars_${student.id}`).catch(() => null),
+      ]);
+
+      if (activity) {
+        setStreak(activity.streak || 0);
+        setGoalQuestions(activity.questionsToday || 0);
+        const backendStars = activity.stars ?? 0;
+        const savedStars = savedStarsStr ? parseInt(savedStarsStr, 10) : 0;
+        const finalStars = Math.max(backendStars, isNaN(savedStars) ? 0 : savedStars);
+        setStars(finalStars);
+        if (finalStars > savedStars) {
+          SecureStore.setItemAsync(`@kidsko_stars_${student.id}`, String(finalStars)).catch(() => {});
+        }
+      } else if (savedStarsStr) {
+        const parsed = parseInt(savedStarsStr, 10);
+        setStars(isNaN(parsed) ? 0 : parsed);
+      }
+    } catch (err) {
+      console.warn('[HomeScreen] Failed to load student stats:', err);
     }
-  };
+  }, [student.id]);
 
   useEffect(() => {
-    (async () => {
-      const savedUserId = await getSavedUserId();
-      if (savedUserId) {
-        configureBilling(savedUserId);
-      }
-    })();
-    loadStudents();
-  }, []);
+    loadStudentStats();
+  }, [loadStudentStats, refreshKey]);
 
-  const handleAddStudent = async () => {
-    if (!newName.trim()) return;
-    setAdding(true);
-    setErrorMsg(null);
-    try {
-      await createStudent(newName.trim());
-      setNewName('');
-      await loadStudents();
-    } catch (err: any) {
-      setErrorMsg(err.message);
-    } finally {
-      setAdding(false);
-    }
+  // Hero greeting speech bubble rotation
+  const [msgIdx, setMsgIdx] = useState(0);
+  const bubbleScale = useRef(new Animated.Value(1)).current;
+  const ctaPulse = useRef(new Animated.Value(1)).current;
+
+  // Pulse animation on the Talk button
+  useEffect(() => {
+    const loop = Animated.loop(
+      Animated.sequence([
+        Animated.timing(ctaPulse, {
+          toValue: 1.025,
+          duration: 1100,
+          easing: Easing.inOut(Easing.ease),
+          useNativeDriver: true,
+        }),
+        Animated.timing(ctaPulse, {
+          toValue: 1,
+          duration: 1100,
+          easing: Easing.inOut(Easing.ease),
+          useNativeDriver: true,
+        }),
+      ])
+    );
+    loop.start();
+    return () => loop.stop();
+  }, [ctaPulse]);
+
+  // Rotate hero messages every 6.5s
+  useEffect(() => {
+    const timer = setInterval(() => {
+      Animated.sequence([
+        Animated.timing(bubbleScale, {
+          toValue: 0.85,
+          duration: 160,
+          useNativeDriver: true,
+        }),
+        Animated.timing(bubbleScale, {
+          toValue: 1,
+          duration: 220,
+          easing: Easing.out(Easing.back(1.5)),
+          useNativeDriver: true,
+        }),
+      ]).start();
+      setMsgIdx((prev) => (prev + 1) % HERO_MESSAGES.length);
+    }, 6500);
+
+    return () => clearInterval(timer);
+  }, [bubbleScale]);
+
+  const handleMascotTap = () => {
+    triggerAskieReaction('⭐');
+    setStars((s) => {
+      const nextStars = s + 5;
+      SecureStore.setItemAsync(`@kidsko_stars_${student.id}`, String(nextStars)).catch(() => {});
+      return nextStars;
+    });
+    Animated.sequence([
+      Animated.timing(bubbleScale, { toValue: 1.15, duration: 120, useNativeDriver: true }),
+      Animated.timing(bubbleScale, { toValue: 1, duration: 180, useNativeDriver: true }),
+    ]).start();
   };
 
-  const handleLogout = async () => {
-    await clearToken();
-    onLoggedOut();
-  };
-
-  const triggerTranscriptGate = (student: Student) => {
-    setTargetStudent(student);
-    setGateAction('transcript');
-    setGateVisible(true);
-  };
-
-  const triggerLogoutGate = () => {
-    setGateAction('logout');
-    setGateVisible(true);
-  };
+  const currentMsg = HERO_MESSAGES[msgIdx].replace('{name}', firstName);
 
   return (
-    <View style={styles.container}>
-      <Text style={styles.title}>Kidsko.ai 🦉</Text>
-      <Text style={styles.subtitle}>Select a student to chat or call live</Text>
+    <View style={[styles.container, { paddingTop: insets.top + 8 }]}>
+      {/* ── Top Gamified Stats Bar ── */}
+      <FadeSlideIn delay={0}>
+        <View style={styles.statsBar}>
+          {/* Day Streak Pill */}
+          <View style={styles.streakPill}>
+            <Text style={styles.streakFlame}>🔥</Text>
+            <Text style={styles.streakCount}>{streak}</Text>
+          </View>
 
-      <View style={styles.addRow}>
-        <TextInput
-          style={styles.input}
-          placeholder="Student name (e.g. Aisha)"
-          value={newName}
-          onChangeText={setNewName}
-        />
-        <Pressable style={styles.addButton} onPress={handleAddStudent} disabled={adding}>
-          {adding ? <ActivityIndicator color="#fff" /> : <Text style={styles.addButtonText}>Add</Text>}
-        </Pressable>
-      </View>
+          {/* Stars Pill */}
+          <View style={styles.starPill}>
+            <Text style={styles.starIcon}>⭐</Text>
+            <Text style={styles.starCount}>{stars}</Text>
+          </View>
 
-      {errorMsg && <Text style={styles.error}>{errorMsg}</Text>}
-
-      {loading ? (
-        <ActivityIndicator style={{ marginTop: 20 }} />
-      ) : (
-        <FlatList
-          data={students}
-          keyExtractor={(item) => item.id}
-          style={{ marginTop: 16 }}
-          renderItem={({ item }) => (
-            <View style={styles.studentCard}>
-              <Pressable style={styles.studentRow} onPress={() => onSelectStudent(item)}>
-                <Text style={styles.studentEmoji}>🧒</Text>
-                <Text style={styles.studentName}>{item.student_name}</Text>
-              </Pressable>
-              <Pressable style={styles.voiceBtn} onPress={() => onOpenVoiceCall(item)}>
-                <Text style={styles.voiceBtnText}>🎙️ Call</Text>
-              </Pressable>
-              <Pressable style={styles.chatBtn} onPress={() => onSelectStudent(item)}>
-                <Text style={styles.chatBtnText}>💬 Chat</Text>
-              </Pressable>
-              <Pressable style={styles.transcriptBtn} onPress={() => triggerTranscriptGate(item)}>
-                <Text style={styles.transcriptBtnText}>📜 History</Text>
-              </Pressable>
+          {/* Child Profile Chip */}
+          <PressScale style={styles.profileTouch} onPress={onOpenProfile}>
+            <View style={styles.profileBadge}>
+              <Text style={styles.profileEmoji}>{avatarOption.emoji}</Text>
+              <Text style={styles.profileName} numberOfLines={1}>
+                {firstName}
+              </Text>
             </View>
-          )}
-          ListEmptyComponent={<Text style={styles.empty}>No students yet — add one above.</Text>}
-        />
-      )}
+          </PressScale>
+        </View>
+      </FadeSlideIn>
 
-      <Pressable style={styles.logoutButton} onPress={triggerLogoutGate}>
-        <Text style={styles.logoutText}>Log Out</Text>
-      </Pressable>
+      <ScrollView
+        contentContainerStyle={[styles.scrollContent, { paddingBottom: insets.bottom + 100 }]}
+        showsVerticalScrollIndicator={false}
+        keyboardShouldPersistTaps="handled"
+      >
+        {/* ── Hero Greeting & Interactive Companion ── */}
+        <FadeSlideIn delay={60}>
+          <View style={styles.heroRow}>
+            <Pressable onPress={handleMascotTap} style={styles.mascotTouch}>
+              <AskieCompanion size="m" state="idle" interactive={true} onPress={handleMascotTap} standing={true} />
+            </Pressable>
 
-      <ParentalGate
-        visible={gateVisible}
-        onSuccess={() => {
-          setGateVisible(false);
-          if (gateAction === 'logout') {
-            handleLogout();
-          } else if (gateAction === 'transcript' && targetStudent) {
-            onOpenTranscript(targetStudent);
-          }
-        }}
-        onCancel={() => setGateVisible(false)}
-      />
+            <Animated.View style={[styles.speechBubble, { transform: [{ scale: bubbleScale }] }]}>
+              <View style={styles.speechPointer} />
+              <Text style={styles.speechText}>{currentMsg}</Text>
+            </Animated.View>
+          </View>
+        </FadeSlideIn>
+
+        {/* ── 2 HUGE Primary Kid-Friendly CTAs ── */}
+        <FadeSlideIn delay={120}>
+          <View style={styles.ctaContainer}>
+            {/* 1. Talk to me! Button */}
+            <Animated.View style={{ transform: [{ scale: ctaPulse }] }}>
+              <Pressable
+                style={({ pressed }) => [
+                  styles.talkBigBtn,
+                  pressed && { transform: [{ scale: 0.97 }], borderBottomWidth: 2, marginTop: 4 },
+                ]}
+                onPress={() => {
+                  onStartVoice();
+                }}
+                accessibilityRole="button"
+                accessibilityLabel="Talk to me"
+              >
+                <Text style={styles.talkBigEmoji}>🎤</Text>
+                <Text style={styles.talkBigTitle}>Talk to me!</Text>
+              </Pressable>
+            </Animated.View>
+
+            {/* 2. Show me! Button */}
+            <Pressable
+              style={({ pressed }) => [
+                styles.showBigBtn,
+                { marginTop: 12 },
+                pressed && { transform: [{ scale: 0.97 }], borderBottomWidth: 2, marginTop: 16 },
+              ]}
+              onPress={() => {
+                onStartCamera();
+              }}
+              accessibilityRole="button"
+              accessibilityLabel="Show me"
+            >
+              <Text style={styles.showBigEmoji}>📷</Text>
+              <Text style={styles.showBigTitle}>Show me!</Text>
+            </Pressable>
+          </View>
+        </FadeSlideIn>
+
+        {/* ── Today's Goal Card ── */}
+        <FadeSlideIn delay={180}>
+          <View style={styles.goalCard}>
+            <View>
+              <Text style={styles.goalHeading}>Today's Goal</Text>
+              <Text style={styles.goalSubtitle}>
+                {goalQuestions >= goalTotal
+                  ? 'Goal done! 🎉'
+                  : `${goalQuestions} of ${goalTotal} questions`}
+              </Text>
+            </View>
+            {/* Star Dots */}
+            <View style={styles.goalDotsRow}>
+              {Array.from({ length: goalTotal }).map((_, i) => {
+                const done = i < goalQuestions;
+                return (
+                  <View key={i} style={[styles.goalDot, done && styles.goalDotDone]}>
+                    <Text style={{ fontSize: 14 }}>{done ? '⭐' : '•'}</Text>
+                  </View>
+                );
+              })}
+            </View>
+          </View>
+        </FadeSlideIn>
+
+        {/* ── Learn Something New Topic Tiles ── */}
+        <FadeSlideIn delay={240}>
+          <View style={styles.topicsSection}>
+            <Text style={styles.sectionHeading}>Learn something new 💡</Text>
+            <View style={styles.trow}>
+              {TOPICS.map((topic) => (
+                <Pressable
+                  key={topic.key}
+                  style={({ pressed }) => [
+                    styles.tile,
+                    { backgroundColor: topic.bg, borderColor: topic.border },
+                    pressed && styles.tilePressed,
+                  ]}
+                  onPress={() => {
+                    vibrateTap('light');
+                    onSelectTopic(topic.prompt);
+                  }}
+                  accessibilityRole="button"
+                  accessibilityLabel={topic.title}
+                >
+                  <Text style={styles.tileEmoji}>{topic.icon}</Text>
+                  <Text style={styles.tileTitle}>{topic.title}</Text>
+                </Pressable>
+              ))}
+            </View>
+          </View>
+        </FadeSlideIn>
+      </ScrollView>
     </View>
   );
 }
 
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: '#f7f9fc', padding: 24, paddingTop: 60 },
-  title: { fontSize: 28, fontWeight: '800', color: '#1a73e8' },
-  subtitle: { fontSize: 14, color: '#6b7280', marginBottom: 24 },
-  addRow: { flexDirection: 'row', gap: 8 },
-  input: {
+  container: {
     flex: 1,
-    backgroundColor: '#fff',
-    borderWidth: 1,
-    borderColor: '#e5e7eb',
-    borderRadius: 12,
-    padding: 12,
+    backgroundColor: '#FFF8F0',
+  },
+  statsBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 16,
+    paddingBottom: 10,
+    gap: 8,
+  },
+  streakPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#FFF4E6',
+    borderWidth: 2,
+    borderBottomWidth: 4,
+    borderColor: '#FFD8A8',
+    borderRadius: 16,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    gap: 5,
+  },
+  streakFlame: {
+    fontSize: 16,
+  },
+  streakCount: {
+    fontSize: 14,
+    fontFamily: fontFamilies.black,
+    color: '#E8590C',
+  },
+  starPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#FFFBE6',
+    borderWidth: 2,
+    borderBottomWidth: 4,
+    borderColor: '#FFEFA8',
+    borderRadius: 16,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    gap: 5,
+  },
+  starIcon: {
+    fontSize: 16,
+  },
+  starCount: {
+    fontSize: 14,
+    fontFamily: fontFamilies.black,
+    color: '#A67C00',
+  },
+  profileTouch: {
+    marginLeft: 'auto',
+  },
+  profileBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: colors.white,
+    borderWidth: 2,
+    borderBottomWidth: 4,
+    borderColor: colors.border,
+    borderRadius: 18,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    gap: 6,
+  },
+  profileEmoji: {
+    fontSize: 16,
+  },
+  profileName: {
+    fontSize: 13,
+    fontFamily: fontFamilies.bold,
+    color: colors.text,
+    maxWidth: 80,
+  },
+  scrollContent: {
+    paddingHorizontal: 16,
+    paddingTop: 4,
+  },
+  heroRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginVertical: 12,
+    gap: 12,
+  },
+  mascotTouch: {
+    width: 105,
+    height: 105,
+    marginLeft: 10,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  speechBubble: {
+    flex: 1,
+    backgroundColor: colors.white,
+    borderWidth: 2,
+    borderBottomWidth: 5,
+    borderColor: colors.border,
+    borderRadius: 22,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    position: 'relative',
+    ...shadows.card,
+  },
+  speechPointer: {
+    position: 'absolute',
+    left: -8,
+    top: '40%',
+    width: 14,
+    height: 14,
+    backgroundColor: colors.white,
+    borderLeftWidth: 2,
+    borderBottomWidth: 2,
+    borderColor: colors.border,
+    transform: [{ rotate: '45deg' }],
+  },
+  speechText: {
     fontSize: 15,
+    fontFamily: fontFamilies.black,
+    color: colors.text,
+    lineHeight: 20,
   },
-  addButton: { backgroundColor: '#1a73e8', borderRadius: 12, paddingHorizontal: 18, justifyContent: 'center' },
-  addButtonText: { color: '#fff', fontWeight: '700' },
-  studentCard: {
+  ctaContainer: {
+    marginVertical: 10,
+  },
+  talkBigBtn: {
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: '#fff',
-    borderRadius: 14,
-    padding: 10,
-    marginBottom: 10,
-    gap: 4,
-    shadowColor: '#000',
-    shadowOpacity: 0.04,
-    shadowRadius: 6,
-    elevation: 2,
+    justifyContent: 'center',
+    backgroundColor: '#FE5150',
+    borderRadius: 26,
+    height: 76,
+    borderWidth: 2,
+    borderBottomWidth: 6,
+    borderColor: '#D94F4F',
+    gap: 12,
+    ...shadows.button,
   },
-  studentRow: {
+  talkBigEmoji: {
+    fontSize: 34,
+  },
+  talkBigTitle: {
+    fontSize: 24,
+    fontFamily: fontFamilies.black,
+    color: colors.white,
+    letterSpacing: -0.3,
+  },
+  showBigBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: '#4ECDC4',
+    borderRadius: 22,
+    height: 62,
+    borderWidth: 2,
+    borderBottomWidth: 6,
+    borderColor: '#2FA9A0',
+    gap: 10,
+    ...shadows.button,
+  },
+  showBigEmoji: {
+    fontSize: 26,
+  },
+  showBigTitle: {
+    fontSize: 20,
+    fontFamily: fontFamilies.black,
+    color: colors.white,
+  },
+  goalCard: {
+    backgroundColor: colors.white,
+    borderRadius: 22,
+    borderWidth: 2,
+    borderBottomWidth: 5,
+    borderColor: colors.border,
+    paddingHorizontal: 16,
+    paddingVertical: 14,
+    marginTop: 14,
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    ...shadows.card,
+  },
+  goalHeading: {
+    fontSize: 16,
+    fontFamily: fontFamilies.black,
+    color: colors.text,
+  },
+  goalSubtitle: {
+    fontSize: 12,
+    fontFamily: fontFamilies.bold,
+    color: colors.subtext,
+    marginTop: 2,
+  },
+  goalDotsRow: {
+    flexDirection: 'row',
+    gap: 6,
+  },
+  goalDot: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    backgroundColor: '#F5ECDD',
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  goalDotDone: {
+    backgroundColor: '#FFE66D',
+    borderWidth: 1.5,
+    borderColor: '#FFD08A',
+  },
+  topicsSection: {
+    marginTop: 18,
+  },
+  sectionHeading: {
+    fontSize: 18,
+    fontFamily: fontFamilies.black,
+    color: colors.text,
+    marginBottom: 4,
+  },
+  trow: {
+    flexDirection: 'row',
+    gap: 8,
+    marginTop: 8,
+  },
+  tile: {
     flex: 1,
-    flexDirection: 'row',
+    borderRadius: 22,
+    borderWidth: 2,
+    borderBottomWidth: 5,
+    paddingVertical: 14,
+    paddingHorizontal: 2,
     alignItems: 'center',
-    gap: 4,
+    justifyContent: 'center',
+    ...shadows.card,
   },
-  studentEmoji: { fontSize: 18 },
-  studentName: { fontSize: 14, fontWeight: '700', color: '#111' },
-  voiceBtn: {
-    backgroundColor: '#E8F5E9',
-    borderWidth: 1,
-    borderColor: '#A5D6A7',
-    borderRadius: 8,
-    paddingHorizontal: 7,
-    paddingVertical: 6,
+  tileEmoji: {
+    fontSize: 34,
+    marginBottom: 6,
   },
-  voiceBtnText: { fontSize: 11, fontWeight: '700', color: '#2E7D32' },
-  chatBtn: {
-    backgroundColor: '#E6F4FE',
-    borderWidth: 1,
-    borderColor: '#BAE6FD',
-    borderRadius: 8,
-    paddingHorizontal: 7,
-    paddingVertical: 6,
+  tileTitle: {
+    fontSize: 13.5,
+    fontFamily: fontFamilies.black,
+    color: colors.text,
+    textAlign: 'center',
   },
-  chatBtnText: { fontSize: 11, fontWeight: '700', color: '#0369A1' },
-  transcriptBtn: {
-    backgroundColor: '#F3F4F6',
-    borderWidth: 1,
-    borderColor: '#E5E7EB',
-    borderRadius: 8,
-    paddingHorizontal: 7,
-    paddingVertical: 6,
+  tilePressed: {
+    transform: [{ translateY: 2 }],
+    borderBottomWidth: 2,
   },
-  transcriptBtnText: { fontSize: 11, fontWeight: '700', color: '#374151' },
-  empty: { textAlign: 'center', color: '#9ca3af', marginTop: 20 },
-  logoutButton: { marginTop: 'auto', padding: 14, alignItems: 'center' },
-  logoutText: { color: '#EA4335', fontWeight: '700' },
-  error: { color: '#EA4335', marginTop: 8, textAlign: 'center' },
 });

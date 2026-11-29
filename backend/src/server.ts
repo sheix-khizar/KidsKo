@@ -12,11 +12,15 @@ import billingRoutes from './routes/billing';
 import transcriptRoutes from './routes/transcript';
 import adminRoutes from './routes/admin';
 import { attachVoiceSocketServer } from './lib/voiceSocketServer';
+import { runCoppaRetentionCleanup } from './lib/retentionCleanupJob';
 
 dotenv.config();
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3003;
+
+// Enable trust proxy so rate limiters and secure cookies inspect real client IP behind reverse proxies
+app.set('trust proxy', 1);
 
 app.use(helmet());
 app.use(cors());
@@ -29,12 +33,6 @@ const generalLimiter = rateLimit({
 });
 app.use(generalLimiter);
 
-const authLimiter = rateLimit({
-  windowMs: 60 * 1000,
-  max: 5,
-  message: { error: 'Too many attempts. Please wait a minute and try again.' },
-});
-
 app.get('/health', (req: Request, res: Response) => {
   res.status(200).json({
     status: 'ok',
@@ -44,7 +42,7 @@ app.get('/health', (req: Request, res: Response) => {
   });
 });
 
-app.use('/api/auth', authLimiter, authRoutes);
+app.use('/api/auth', authRoutes);
 app.use('/api/students', studentRoutes);
 app.use('/api/chat', chatRoutes);
 app.use('/api/homework', homeworkRoutes);
@@ -64,7 +62,7 @@ const getLocalIp = (): string => {
   return 'localhost';
 };
 
-const httpServer = app.listen(PORT, '0.0.0.0', () => {
+const httpServer = app.listen(PORT, () => {
   const localIp = getLocalIp();
   console.log(`✅ Kidsko backend running on http://0.0.0.0:${PORT}`);
   console.log(`   Host Local:       http://localhost:${PORT}/health`);
@@ -74,3 +72,13 @@ const httpServer = app.listen(PORT, '0.0.0.0', () => {
 });
 
 attachVoiceSocketServer(httpServer);
+
+// Daily COPPA 48-hour photo retention cleanup job
+setInterval(() => {
+  runCoppaRetentionCleanup(48).catch((err) => console.warn('[Scheduled COPPA Cleanup Error]:', err?.message));
+}, 24 * 60 * 60 * 1000);
+
+// Run initial retention pass 60s after startup
+setTimeout(() => {
+  runCoppaRetentionCleanup(48).catch((err) => console.warn('[Startup COPPA Cleanup Error]:', err?.message));
+}, 60 * 1000);

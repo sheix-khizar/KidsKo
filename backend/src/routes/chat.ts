@@ -7,19 +7,49 @@ import { checkAndIncrementUsage } from '../lib/usageLimits';
 import { getCachedAnswer, setCachedAnswer, isPersonalMessage } from '../lib/cache';
 import { logUsageEvent } from '../lib/usageEvents';
 import { getThreadImage, setThreadImage, getThreadStoragePath, awaitPendingUpload } from '../lib/threadImageStore';
-import { downloadHomeworkImageFromStorage, deleteThreadImagesFromStorage } from '../lib/homeworkStorage';
+import {
+  downloadHomeworkImageFromStorage,
+  deleteThreadImagesFromStorage,
+  deleteSingleImageFromStorage,
+  getHomeworkImageSignedUrl,
+} from '../lib/homeworkStorage';
+import { cleanMessageForClient } from '../lib/chatHistory';
 import { supabaseAdmin } from '../lib/supabase';
+import { getMemory, buildMemoryBlock, extractFactsAfterTurn, hasCustomStudentMemory } from '../lib/studentMemory';
 
 const router = Router();
 
 export const MAX_HISTORY_MESSAGES = 10; // Ticket 2.9: bound the payload sent to Gemini for cost control
+
+/**
+ * Filter out transient task/progress phrases (e.g. "I'm stuck", "I'm done")
+ * that contain the token "I'm" / "I am" but contain zero long-term facts,
+ * so we avoid firing unneeded background extraction calls.
+ */
+export function isExtractableStatement(message: string): boolean {
+  if (!message || typeof message !== 'string') return false;
+  const normalized = message.trim().toLowerCase();
+  const transientPhrases = [
+    /\bi('m| am)\s+(stuck|confused|done|finished|lost|ready|here|tired|bored|reading|looking|trying|working|thinking)\b/i,
+    /\bi('m| am)\s+(not\s+sure|asking|wondering)\b/i,
+  ];
+  if (transientPhrases.some((p) => p.test(normalized))) {
+    return false;
+  }
+  return isPersonalMessage(message);
+}
+
+// In-memory throttle map to cap background memory extraction to at most once per thread per 60 seconds
+export const threadExtractionTimestamps = new Map<string, number>();
+export const EXTRACTION_THROTTLE_MS = 60 * 1000;
 
 // Core chat processing pipeline — exported so production routes and integration tests use the exact same single source of truth
 export async function processChatTurnCore(
   supabase: SupabaseClient,
   activeThreadId: string,
   studentId: string,
-  message: string
+  message: string,
+  memoryBlock?: string
 ): Promise<string> {
   // 1. Save user message
   const { error: userMsgError } = await supabase.from('messages').insert({
@@ -135,7 +165,7 @@ export async function processChatTurnCore(
       };
     });
 
-    aiReply = await generateChatReply(history, threadImage);
+    aiReply = await generateChatReply(history, threadImage, memoryBlock);
     aiReply = sanitizeChatResponse(aiReply);
   }
 
@@ -164,6 +194,172 @@ router.post('/cleanup', requireAuth, async (req: Request, res: Response) => {
   } catch (err: any) {
     console.error(`[Chat Cleanup Error]: ${err.message}`);
     return res.status(500).json({ error: 'Could not cleanup thread images' });
+  }
+});
+
+// GET /api/chat/threads?studentId=&limit=30&before=<ISO> (Step 6.2 / 2.2)
+router.get('/threads', requireAuth, async (req: Request, res: Response) => {
+  const studentId = req.query.studentId as string;
+  if (!studentId) {
+    return res.status(400).json({ error: 'studentId is required' });
+  }
+
+  try {
+    // 1. Verify student belongs to caller (same check as transcript.ts)
+    const { data: student, error: studentError } = await req.supabase!
+      .from('students')
+      .select('id')
+      .eq('id', studentId)
+      .eq('parent_id', req.user!.id)
+      .maybeSingle();
+
+    if (studentError || !student) {
+      return res.status(404).json({ error: 'Student not found' });
+    }
+
+    // 2. Pagination & limit setup (default 30, bounded 1-100)
+    const limit = Math.min(Math.max(parseInt(req.query.limit as string, 10) || 30, 1), 100);
+    const before = req.query.before as string | undefined;
+
+    let rawThreads: any[] | null = null;
+    let query = req.supabase!
+      .from('chat_threads')
+      .select('id, title, updated_at, created_at')
+      .eq('student_id', studentId)
+      .order('updated_at', { ascending: false })
+      .limit(limit + 1);
+
+    if (before) {
+      query = query.lt('updated_at', before);
+    }
+
+    const { data, error } = await query;
+    if (error && error.message?.includes('updated_at')) {
+      // Defensive fallback if migration 20261011_chat_history.sql has not yet been executed in Supabase
+      let fallbackQuery = req.supabase!
+        .from('chat_threads')
+        .select('id, title, created_at')
+        .eq('student_id', studentId)
+        .order('created_at', { ascending: false })
+        .limit(limit + 1);
+
+      if (before) {
+        fallbackQuery = fallbackQuery.lt('created_at', before);
+      }
+      const fallbackRes = await fallbackQuery;
+      if (fallbackRes.error) {
+        console.error('[Get Threads Fallback Error]:', fallbackRes.error.message);
+        return res.status(500).json({ error: 'Failed to fetch threads' });
+      }
+      rawThreads = fallbackRes.data;
+    } else if (error) {
+      console.error('[Get Threads Error]:', error.message);
+      return res.status(500).json({ error: 'Failed to fetch threads' });
+    } else {
+      rawThreads = data;
+    }
+
+    const hasMore = (rawThreads?.length || 0) > limit;
+    const sliced = hasMore ? (rawThreads || []).slice(0, limit) : (rawThreads || []);
+    const nextBefore = hasMore && sliced.length > 0
+      ? (sliced[sliced.length - 1].updated_at || sliced[sliced.length - 1].created_at)
+      : null;
+
+    const threads = sliced.map((t: any) => ({
+      id: t.id,
+      title: t.title && t.title.trim() ? t.title.trim() : 'New chat',
+      updatedAt: t.updated_at || t.created_at,
+    }));
+
+    return res.status(200).json({
+      threads,
+      nextBefore,
+    });
+  } catch (err: any) {
+    console.error('[Get Threads Exception]:', err.message);
+    return res.status(500).json({ error: 'Could not fetch threads' });
+  }
+});
+
+// GET /api/chat/threads/:threadId/messages?limit=200 (Step 6.3 / 2.3)
+router.get('/threads/:threadId/messages', requireAuth, async (req: Request, res: Response) => {
+  const { threadId } = req.params;
+  if (!threadId) {
+    return res.status(400).json({ error: 'threadId is required' });
+  }
+
+  try {
+    // 1. Verify thread belongs to one of caller's students
+    const { data: thread, error: threadErr } = await req.supabase!
+      .from('chat_threads')
+      .select('id, student_id')
+      .eq('id', threadId)
+      .maybeSingle();
+
+    if (threadErr || !thread) {
+      return res.status(404).json({ error: 'Thread not found' });
+    }
+
+    const { data: student, error: studentErr } = await req.supabase!
+      .from('students')
+      .select('id')
+      .eq('id', thread.student_id)
+      .eq('parent_id', req.user!.id)
+      .maybeSingle();
+
+    if (studentErr || !student) {
+      return res.status(404).json({ error: 'Thread not found' });
+    }
+
+    // 2. Fetch latest messages (default 200, max 200) in chronological order
+    const limit = Math.min(Math.max(parseInt(req.query.limit as string, 10) || 200, 1), 200);
+
+    const { data: rawMessages, error: msgsErr } = await req.supabase!
+      .from('messages')
+      .select('role, content, created_at')
+      .eq('thread_id', threadId)
+      .order('created_at', { ascending: false })
+      .limit(limit);
+
+    if (msgsErr) {
+      console.error('[Get Messages Error]:', msgsErr.message);
+      return res.status(500).json({ error: 'Failed to fetch messages' });
+    }
+
+    const chronological = (rawMessages || []).reverse();
+
+    const messages = await Promise.all(
+      chronological.map(async (m: any) => {
+        const rawContent = m.content || '';
+        const cleaned = cleanMessageForClient(m.role, rawContent, m.created_at);
+        let imageUrl: string | undefined;
+
+        if (cleaned.hasImage && !cleaned.imageExpired) {
+          const storageMatch = rawContent.match(/\[STORAGE:([^\]]+)\]/i);
+          if (storageMatch && storageMatch[1]) {
+            const url = await getHomeworkImageSignedUrl(supabaseAdmin, storageMatch[1].trim());
+            if (url) imageUrl = url;
+          } else {
+            const inlineMatch = rawContent.match(/\[IMAGE:([^\]]+)\]/i);
+            if (inlineMatch && inlineMatch[1]) {
+              imageUrl = `data:image/jpeg;base64,${inlineMatch[1].trim()}`;
+            }
+          }
+        }
+
+        return {
+          ...cleaned,
+          ...(imageUrl ? { imageUrl } : {}),
+        };
+      })
+    );
+
+    return res.status(200).json({
+      messages,
+    });
+  } catch (err: any) {
+    console.error('[Get Messages Exception]:', err.message);
+    return res.status(500).json({ error: 'Could not fetch messages' });
   }
 });
 
@@ -228,7 +424,12 @@ router.post('/', requireAuth, userRateLimit, async (req: Request, res: Response)
     const gradeBand = student?.grade_band || 'Grade 3';
     const studentName = student?.student_name;
 
-    if (isFreshThread && !isPersonalMessage(message)) {
+    const memory = await getMemory(req.supabase!, studentId);
+    const hasCustomMemory = memory ? hasCustomStudentMemory(memory) : false;
+    const memoryBlock = hasCustomMemory ? buildMemoryBlock(memory, studentName) : '';
+    const hasActiveMemory = Boolean(memoryBlock && memoryBlock.trim().length > 0);
+
+    if (isFreshThread && !isPersonalMessage(message) && !hasActiveMemory) {
       const cached = await getCachedAnswer(message, gradeBand);
       if (cached) {
         aiReply = sanitizeChatResponse(cached);
@@ -243,14 +444,55 @@ router.post('/', requireAuth, userRateLimit, async (req: Request, res: Response)
     }
 
     if (!servedFromCache) {
-      aiReply = await processChatTurnCore(req.supabase!, activeThreadId, studentId, message);
+      aiReply = await processChatTurnCore(req.supabase!, activeThreadId, studentId, message, memoryBlock);
       const containsStudentName = !!(studentName && new RegExp(`\\b${studentName.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(aiReply));
-      if (isFreshThread && !isPersonalMessage(message) && !containsStudentName) {
+      const containsPreferredName = !!(memory.preferredName && new RegExp(`\\b${memory.preferredName.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(aiReply));
+      if (isFreshThread && !isPersonalMessage(message) && !hasActiveMemory && !containsStudentName && !containsPreferredName) {
         await setCachedAnswer(message, aiReply, gradeBand);
       }
     }
 
     await logUsageEvent(req.supabase!, req.user!.id, studentId, 'message');
+
+    // Step 9.4: Run memory extraction unawaited (when enabled, and either isExtractableStatement or every 8th user message)
+    if (memory.enabled) {
+      const isExtractable = isExtractableStatement(message);
+      const triggerExtraction = async () => {
+        let shouldRun = isExtractable;
+        if (!shouldRun) {
+          try {
+            const { count } = await req.supabase!
+              .from('messages')
+              .select('*', { count: 'exact', head: true })
+              .eq('thread_id', activeThreadId)
+              .eq('role', 'user');
+            if (count && count % 8 === 0) {
+              shouldRun = true;
+            }
+          } catch {}
+        }
+        if (shouldRun) {
+          const lastRun = threadExtractionTimestamps.get(activeThreadId) || 0;
+          const now = Date.now();
+          if (now - lastRun < EXTRACTION_THROTTLE_MS) {
+            return; // Throttle: avoid hammering Gemini if extraction ran recently in this thread
+          }
+          threadExtractionTimestamps.set(activeThreadId, now);
+
+          await extractFactsAfterTurn(
+            req.supabase!,
+            studentId,
+            req.user!.id,
+            message,
+            activeThreadId,
+            memory
+          );
+        }
+      };
+      void triggerExtraction().catch((extractErr: any) => {
+        console.error('[Memory Extraction Background Error]:', extractErr?.message || extractErr);
+      });
+    }
 
     return res.status(200).json({
       threadId: activeThreadId,
@@ -261,6 +503,115 @@ router.post('/', requireAuth, userRateLimit, async (req: Request, res: Response)
   } catch (error: any) {
     console.error('Chat error:', error.message);
     return res.status(500).json({ error: 'Something went wrong. Please try again.' });
+  }
+});
+
+// POST /api/chat/retention/prune (Enforce Chat History Retention - 30 or 90 days)
+router.post('/retention/prune', requireAuth, async (req: Request, res: Response) => {
+  const { retentionDays } = req.body || {};
+  if (!retentionDays || (retentionDays !== 30 && retentionDays !== 90)) {
+    return res.status(400).json({ error: 'retentionDays must be 30 or 90' });
+  }
+
+  const parentId = req.user!.id;
+  const cutoffDate = new Date(Date.now() - Number(retentionDays) * 24 * 60 * 60 * 1000).toISOString();
+
+  try {
+    // 1. Get all students of this parent
+    const { data: students } = await req.supabase!
+      .from('students')
+      .select('id')
+      .eq('parent_id', parentId);
+
+    const studentIds = (students || []).map((s: any) => s.id);
+    if (studentIds.length === 0) {
+      return res.status(200).json({ success: true, prunedCount: 0 });
+    }
+
+    // 2. Get thread IDs for these students
+    const { data: threads } = await req.supabase!
+      .from('chat_threads')
+      .select('id')
+      .in('student_id', studentIds);
+
+    const threadIds = (threads || []).map((t: any) => t.id);
+    if (threadIds.length === 0) {
+      return res.status(200).json({ success: true, prunedCount: 0, prunedThreadsCount: 0 });
+    }
+
+    // 3. Find and delete photos in storage & thread_images older than cutoffDate
+    let prunedImagesCount = 0;
+    try {
+      const { data: oldImages } = await req.supabase!
+        .from('thread_images')
+        .select('id, storage_path, thread_id')
+        .in('thread_id', threadIds)
+        .lt('created_at', cutoffDate);
+
+      if (oldImages && oldImages.length > 0) {
+        for (const img of oldImages) {
+          if (img.storage_path) {
+            await deleteSingleImageFromStorage(supabaseAdmin, img.storage_path);
+            prunedImagesCount++;
+          }
+        }
+        await req.supabase!
+          .from('thread_images')
+          .delete()
+          .in('id', oldImages.map((i: any) => i.id));
+      }
+    } catch (imgPruneErr: any) {
+      console.warn('[Chat Retention Image Prune Warning]:', imgPruneErr?.message);
+    }
+
+    // 4. Delete messages older than cutoffDate
+    const { data: deleted, error } = await req.supabase!
+      .from('messages')
+      .delete()
+      .in('thread_id', threadIds)
+      .lt('created_at', cutoffDate)
+      .select('id');
+
+    if (error) {
+      console.error('[Chat Retention Error]:', error.message);
+      return res.status(500).json({ error: 'Failed to prune older chat history' });
+    }
+
+    const prunedCount = deleted?.length || 0;
+
+    // 5. Clean up empty chat threads (threads that have 0 remaining messages)
+    let prunedThreadsCount = 0;
+    try {
+      for (const tId of threadIds) {
+        const { count, error: countErr } = await req.supabase!
+          .from('messages')
+          .select('id', { count: 'exact', head: true })
+          .eq('thread_id', tId);
+
+        if (!countErr && (count === null || count === 0)) {
+          // Purge any remaining images in storage for this empty thread
+          await deleteThreadImagesFromStorage(supabaseAdmin, tId);
+          await req.supabase!.from('thread_images').delete().eq('thread_id', tId);
+          await req.supabase!.from('chat_threads').delete().eq('id', tId);
+          prunedThreadsCount++;
+        }
+      }
+    } catch (emptyThreadErr: any) {
+      console.warn('[Chat Retention Empty Threads Cleanup Warning]:', emptyThreadErr?.message);
+    }
+
+    console.log(`[Chat Retention Pruned]: ParentId=${parentId}, Retention=${retentionDays}d, Cutoff=${cutoffDate}, PrunedMsgs=${prunedCount}, PrunedImages=${prunedImagesCount}, PrunedEmptyThreads=${prunedThreadsCount}`);
+    return res.status(200).json({
+      success: true,
+      prunedCount,
+      prunedImagesCount,
+      prunedThreadsCount,
+      cutoffDate,
+      retentionDays,
+    });
+  } catch (err: any) {
+    console.error('[Chat Retention Exception]:', err?.message || err);
+    return res.status(500).json({ error: 'Failed to prune chat history' });
   }
 });
 

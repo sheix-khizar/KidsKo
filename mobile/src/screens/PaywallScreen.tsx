@@ -1,14 +1,54 @@
-import { useEffect, useState } from 'react';
-import { View, Text, Pressable, StyleSheet, ActivityIndicator, Alert, ScrollView } from 'react-native';
-import { getCurrentOffering, getMonthlyPackage, getAnnualPackage, purchasePackage } from '../services/billing';
+import React, { useEffect, useState } from 'react';
+import {
+  View,
+  Text,
+  Pressable,
+  StyleSheet,
+  ActivityIndicator,
+  Alert,
+  ScrollView,
+} from 'react-native';
+import {
+  getCurrentOffering,
+  getMonthlyPackage,
+  getAnnualPackage,
+  purchasePackage,
+} from '../services/billing';
+import { colors, radii, spacing, typography, fontFamilies, gradients, shadows } from '../theme';
+import { LinearGradient } from '../ui/LinearGradient';
+import { PressScale, FadeSlideIn, Bounce } from '../ui/motion';
+import { useSafeAreaInsets } from '../ui/safeArea';
+import { AskieCompanion } from '../ui/AskieCompanion';
+import { AppIcon } from '../ui/AppIcon';
+import ParentalGate from '../components/ParentalGate';
 
-type Props = { onBack: () => void; onPurchased: () => void };
+type Props = {
+  onBack: () => void;
+  onPurchased: () => void;
+  limitBanner?: string | null;
+  requireParentalGate?: boolean;
+  onOpenParentsDashboard?: () => void;
+};
 
-export default function PaywallScreen({ onBack, onPurchased }: Props) {
+export default function PaywallScreen({
+  onBack,
+  onPurchased,
+  limitBanner,
+  requireParentalGate = false,
+  onOpenParentsDashboard,
+}: Props) {
   const [offering, setOffering] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [purchasing, setPurchasing] = useState(false);
   const [selectedPlan, setSelectedPlan] = useState<'yearly' | 'monthly'>('yearly');
+  const [gateVisible, setGateVisible] = useState(false);
+  const [pendingGateAction, setPendingGateAction] = useState<'purchase' | 'dashboard' | null>(null);
+  const [parentVerified, setParentVerified] = useState(!requireParentalGate);
+  const insets = useSafeAreaInsets();
+
+  useEffect(() => {
+    setParentVerified(!requireParentalGate);
+  }, [requireParentalGate]);
 
   useEffect(() => {
     (async () => {
@@ -18,16 +58,25 @@ export default function PaywallScreen({ onBack, onPurchased }: Props) {
     })();
   }, []);
 
-  const handleUpgrade = async () => {
-    const targetPackage = selectedPlan === 'yearly' ? getAnnualPackage(offering) : getMonthlyPackage(offering);
+  const executePurchase = async () => {
+    const targetPackage =
+      selectedPlan === 'yearly'
+        ? getAnnualPackage(offering)
+        : getMonthlyPackage(offering);
 
     if (!targetPackage) {
       if (__DEV__) {
-        Alert.alert('Sandbox Mode', `Simulating ${selectedPlan === 'yearly' ? 'Annual ($199/yr)' : 'Monthly ($19.99/mo)'} purchase for dev testing.`);
+        Alert.alert(
+          'Sandbox Mode',
+          `Simulating ${selectedPlan === 'yearly' ? 'Annual ($199/yr)' : 'Monthly ($19.99/mo)'} purchase for dev testing.`
+        );
         onPurchased();
         return;
       }
-      Alert.alert('Package Unavailable', 'The selected subscription package could not be loaded. Please try again.');
+      Alert.alert(
+        'Package Unavailable',
+        'The selected subscription package could not be loaded. Please try again.'
+      );
       return;
     }
 
@@ -44,10 +93,29 @@ export default function PaywallScreen({ onBack, onPurchased }: Props) {
     }
   };
 
+  const handleUpgrade = async () => {
+    if (!parentVerified) {
+      setPendingGateAction('purchase');
+      setGateVisible(true);
+      return;
+    }
+    await executePurchase();
+  };
+
+  const handleOpenParentsFromPaywall = () => {
+    if (!onOpenParentsDashboard) return;
+    if (!parentVerified) {
+      setPendingGateAction('dashboard');
+      setGateVisible(true);
+      return;
+    }
+    onOpenParentsDashboard();
+  };
+
   if (loading) {
     return (
       <View style={styles.loadingContainer}>
-        <ActivityIndicator size="large" color="#1a73e8" />
+        <ActivityIndicator size="large" color={colors.coralStrong} />
       </View>
     );
   }
@@ -56,70 +124,252 @@ export default function PaywallScreen({ onBack, onPurchased }: Props) {
   const monthlyPackage = getMonthlyPackage(offering);
 
   const yearlyPriceText = yearlyPackage?.product?.priceString || '$199/year';
-  const monthlyPriceText = monthlyPackage?.product?.priceString || '$19.99/month';
+  const monthlyPriceText =
+    monthlyPackage?.product?.priceString || '$19.99/month';
 
   return (
-    <ScrollView contentContainerStyle={styles.container}>
-      <Text style={styles.title}>Unlock Kidsko Premium 🦉</Text>
-      <Text style={styles.subtitle}>Supercharge your child's learning with expanded Voice, Video & Chat guidance</Text>
-
-      {/* Plan Selection Toggle Cards */}
-      <View style={styles.plansContainer}>
-        {/* Yearly Card (Recommended) */}
-        <Pressable
-          style={[styles.planCard, selectedPlan === 'yearly' && styles.selectedPlanCard]}
-          onPress={() => setSelectedPlan('yearly')}
-        >
-          <View style={styles.badge}>
-            <Text style={styles.badgeText}>SAVE 17% • BEST VALUE</Text>
+    <ScrollView
+      style={{ flex: 1, backgroundColor: colors.background }}
+      contentContainerStyle={[
+        styles.container,
+        {
+          paddingTop: Math.max(insets.top, 24) + 12,
+          paddingBottom: Math.max(insets.bottom, 24) + 16,
+        },
+      ]}
+      bounces={false}
+      showsVerticalScrollIndicator={false}
+    >
+      {/* Top Navigation Bar */}
+      <View style={styles.topNav}>
+        <PressScale onPress={onBack}>
+          <View style={[styles.backBtn, { flexDirection: 'row', alignItems: 'center', gap: 6 }]}>
+            <AppIcon name="close" size={13} color={colors.text} strokeWidth={2.4} />
+            <Text style={styles.backBtnText}>Close</Text>
           </View>
-          <View style={styles.planHeader}>
-            <View>
-              <Text style={styles.planTitle}>Annual Plan</Text>
-              <Text style={styles.planPriceDetail}>$16.58 / month (billed yearly)</Text>
-            </View>
-            <Text style={styles.planPrice}>{yearlyPriceText}</Text>
-          </View>
-        </Pressable>
-
-        {/* Monthly Card */}
-        <Pressable
-          style={[styles.planCard, selectedPlan === 'monthly' && styles.selectedPlanCard]}
-          onPress={() => setSelectedPlan('monthly')}
-        >
-          <View style={styles.planHeader}>
-            <View>
-              <Text style={styles.planTitle}>Monthly Plan</Text>
-              <Text style={styles.planPriceDetail}>Flexible month-to-month</Text>
-            </View>
-            <Text style={styles.planPrice}>{monthlyPriceText}</Text>
-          </View>
-        </Pressable>
+        </PressScale>
       </View>
+
+      {limitBanner ? (
+        <FadeSlideIn delay={0}>
+          <View style={styles.limitAlertBanner}>
+            <Text style={styles.limitAlertTitle}>⏱️ Limit Reached</Text>
+            <Text style={styles.limitAlertText}>{limitBanner}</Text>
+            <Text style={styles.limitAlertSub}>
+              🔒 Grown-ups only: Parent PIN is required to unlock Premium or manage limits.
+            </Text>
+          </View>
+        </FadeSlideIn>
+      ) : null}
+
+      {/* Header with Mascot Badge */}
+      <FadeSlideIn delay={0}>
+        <View style={styles.header}>
+          <View style={{ marginBottom: 12 }}>
+            <AskieCompanion size="m" state="idle" standing={true} blinkOnly={true} />
+          </View>
+          <Text style={styles.title}>Unlock Kidsko Premium</Text>
+          <Text style={styles.subtitle}>
+            Supercharge your child's learning with expanded Voice, Video & Chat guidance
+          </Text>
+        </View>
+      </FadeSlideIn>
+
+      {/* Plan Selection Cards */}
+      <FadeSlideIn delay={60}>
+        <View style={styles.plansContainer}>
+          {/* Yearly Card (Recommended) */}
+          <PressScale
+            onPress={() => setSelectedPlan('yearly')}
+            style={styles.planCardScale}
+            accessibilityRole="radio"
+            accessibilityState={{ selected: selectedPlan === 'yearly' }}
+            accessibilityLabel="Annual Plan, $199 per year, best value"
+          >
+            <View
+              style={[
+                styles.planCard,
+                selectedPlan === 'yearly' && styles.selectedPlanCard,
+              ]}
+            >
+              <LinearGradient
+                colors={gradients.primary.colors}
+                start={gradients.primary.start}
+                end={gradients.primary.end}
+                style={styles.ribbon}
+              >
+                <Text style={styles.ribbonText}>SAVE 17% • BEST VALUE</Text>
+              </LinearGradient>
+              <View style={styles.planHeader}>
+                <View style={styles.planTitleCol}>
+                  <Text style={styles.planTitle}>Annual Plan</Text>
+                  <Text style={styles.planPriceDetail}>
+                    $16.58 / month (billed yearly)
+                  </Text>
+                </View>
+                <View style={styles.planPriceCol}>
+                  <Text
+                    style={[
+                      styles.planPrice,
+                      selectedPlan === 'yearly' && styles.selectedPlanPrice,
+                    ]}
+                  >
+                    {yearlyPriceText}
+                  </Text>
+                </View>
+              </View>
+            </View>
+          </PressScale>
+
+          {/* Monthly Card */}
+          <PressScale
+            onPress={() => setSelectedPlan('monthly')}
+            style={styles.planCardScale}
+            accessibilityRole="radio"
+            accessibilityState={{ selected: selectedPlan === 'monthly' }}
+            accessibilityLabel="Monthly Plan, $19.99 per month"
+          >
+            <View
+              style={[
+                styles.planCard,
+                selectedPlan === 'monthly' && styles.selectedPlanCard,
+              ]}
+            >
+              <View style={styles.planHeader}>
+                <View style={styles.planTitleCol}>
+                  <Text style={styles.planTitle}>Monthly Plan</Text>
+                  <Text style={styles.planPriceDetail}>
+                    Flexible month-to-month subscription
+                  </Text>
+                </View>
+                <View style={styles.planPriceCol}>
+                  <Text
+                    style={[
+                      styles.planPrice,
+                      selectedPlan === 'monthly' && styles.selectedPlanPrice,
+                    ]}
+                  >
+                    {monthlyPriceText}
+                  </Text>
+                </View>
+              </View>
+            </View>
+          </PressScale>
+        </View>
+      </FadeSlideIn>
 
       {/* Features List */}
-      <View style={styles.featuresContainer}>
-        <Text style={styles.featureItem}>✓ 100 Voice & Video minutes / week (vs. 10 free)</Text>
-        <Text style={styles.featureItem}>✓ 200 text chat messages / week (vs. 30 free)</Text>
-        <Text style={styles.featureItem}>✓ 15 homework photo uploads / week (vs. 3 free)</Text>
-        <Text style={styles.featureItem}>✓ Shared pooled family allowance across all children</Text>
-        <Text style={styles.featureItem}>✓ Detailed parent progress reports & transcripts</Text>
+      <FadeSlideIn delay={120}>
+        <View style={styles.featuresCard}>
+          <Text style={styles.featuresHeading}>
+            Everything included with Premium:
+          </Text>
+          <View style={styles.featureItem}>
+            <AppIcon name="check" size={16} color={colors.green} strokeWidth={2.8} />
+            <Text style={styles.featureText}>
+              100 Voice & Video minutes / week (vs. 10 free)
+            </Text>
+          </View>
+          <View style={styles.featureItem}>
+            <AppIcon name="check" size={16} color={colors.green} strokeWidth={2.8} />
+            <Text style={styles.featureText}>
+              200 text chat messages / week (vs. 30 free)
+            </Text>
+          </View>
+          <View style={styles.featureItem}>
+            <AppIcon name="check" size={16} color={colors.green} strokeWidth={2.8} />
+            <Text style={styles.featureText}>
+              15 homework photo uploads / week (vs. 3 free)
+            </Text>
+          </View>
+          <View style={styles.featureItem}>
+            <AppIcon name="check" size={16} color={colors.green} strokeWidth={2.8} />
+            <Text style={styles.featureText}>
+              Shared pooled family allowance across all children
+            </Text>
+          </View>
+          <View style={styles.featureItem}>
+            <AppIcon name="check" size={16} color={colors.green} strokeWidth={2.8} />
+            <Text style={styles.featureText}>
+              Detailed parent progress reports & transcripts
+            </Text>
+          </View>
+        </View>
+      </FadeSlideIn>
+
+      {/* Trust Line */}
+      <View style={styles.trustLineContainer}>
+        <Text style={styles.trustLine}>
+          🔒 No ads. Kids' data stays private.
+        </Text>
       </View>
 
-      {/* Action Buttons */}
-      <Pressable style={styles.button} onPress={handleUpgrade} disabled={purchasing}>
-        {purchasing ? (
-          <ActivityIndicator color="#fff" />
-        ) : (
-          <Text style={styles.buttonText}>
-            {selectedPlan === 'yearly' ? 'Start Annual Plan ($199/yr)' : 'Start Monthly Plan ($19.99/mo)'}
-          </Text>
-        )}
-      </Pressable>
+      {/* Action CTA with Gradient */}
+      <FadeSlideIn delay={180}>
+        <PressScale
+          onPress={handleUpgrade}
+          disabled={purchasing}
+          style={styles.ctaScale}
+          accessibilityRole="button"
+          accessibilityLabel={
+            selectedPlan === 'yearly'
+              ? 'Start Annual Plan'
+              : 'Start Monthly Plan'
+          }
+        >
+          <LinearGradient
+            colors={gradients.primary.colors}
+            start={gradients.primary.start}
+            end={gradients.primary.end}
+            style={[styles.buttonGradient, purchasing && styles.buttonDisabled]}
+          >
+            {purchasing ? (
+              <ActivityIndicator color={colors.white} />
+            ) : (
+              <Text style={styles.buttonText}>
+                {selectedPlan === 'yearly'
+                  ? 'Start Annual Plan ($199/yr) 🚀'
+                  : 'Start Monthly Plan ($19.99/mo) 🚀'}
+              </Text>
+            )}
+          </LinearGradient>
+        </PressScale>
+      </FadeSlideIn>
 
-      <Pressable onPress={onBack} style={styles.cancelBtn}>
-        <Text style={styles.cancelText}>Not now, stay on free plan</Text>
-      </Pressable>
+      {/* Parent Dashboard Option (if triggered from child screen) */}
+      {onOpenParentsDashboard && (
+        <PressScale onPress={handleOpenParentsFromPaywall}>
+          <View style={styles.parentDashBtn}>
+            <Text style={styles.parentDashBtnText}>🔒 Go to Parent Dashboard</Text>
+          </View>
+        </PressScale>
+      )}
+
+      {/* Cancel / Dismiss */}
+      <PressScale onPress={onBack}>
+        <View style={styles.cancelBtn}>
+          <Text style={styles.cancelText}>Not now, stay on free plan</Text>
+        </View>
+      </PressScale>
+
+      <ParentalGate
+        visible={gateVisible}
+        onSuccess={() => {
+          setGateVisible(false);
+          setParentVerified(true);
+          const action = pendingGateAction;
+          setPendingGateAction(null);
+          if (action === 'dashboard') {
+            onOpenParentsDashboard?.();
+          } else {
+            void executePurchase();
+          }
+        }}
+        onCancel={() => {
+          setGateVisible(false);
+          setPendingGateAction(null);
+        }}
+      />
     </ScrollView>
   );
 }
@@ -127,120 +377,253 @@ export default function PaywallScreen({ onBack, onPurchased }: Props) {
 const styles = StyleSheet.create({
   container: {
     flexGrow: 1,
-    padding: 24,
-    justifyContent: 'center',
-    backgroundColor: '#f8fafc',
-    paddingTop: 60,
+    paddingHorizontal: spacing.lg,
+    backgroundColor: colors.background,
   },
   loadingContainer: {
     flex: 1,
     justifyContent: 'center',
     alignItems: 'center',
-    backgroundColor: '#fff',
+    backgroundColor: colors.background,
+  },
+  topNav: {
+    flexDirection: 'row',
+    justifyContent: 'flex-end',
+    marginBottom: spacing.sm,
+  },
+  backBtn: {
+    paddingVertical: 8,
+    paddingHorizontal: 14,
+    borderRadius: radii.pill,
+    backgroundColor: 'rgba(45, 52, 54, 0.08)',
+    minHeight: 44,
+    minWidth: 44,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  backBtnText: {
+    fontSize: 14,
+    fontFamily: fontFamilies.bold,
+    color: colors.text,
+  },
+  header: {
+    alignItems: 'center',
+    marginBottom: spacing.lg,
+  },
+  mascotBadge: {
+    width: 72,
+    height: 72,
+    borderRadius: 24,
+    justifyContent: 'center',
+    alignItems: 'center',
+    marginBottom: 12,
+    ...shadows.glow(colors.coral, 16, 6),
+  },
+  mascotEmoji: {
+    fontSize: 36,
   },
   title: {
-    fontSize: 26,
-    fontWeight: '900',
+    ...typography.heading,
+    fontSize: 24,
+    fontFamily: fontFamilies.black,
+    color: colors.text,
     textAlign: 'center',
     marginBottom: 6,
-    color: '#0f172a',
   },
   subtitle: {
-    fontSize: 15,
+    ...typography.body,
+    fontSize: 13,
+    color: colors.subtext,
     textAlign: 'center',
-    color: '#64748b',
-    marginBottom: 24,
-    paddingHorizontal: 12,
+    lineHeight: 18,
+    maxWidth: 300,
   },
   plansContainer: {
-    marginBottom: 20,
     gap: 12,
+    marginBottom: spacing.lg,
+  },
+  planCardScale: {
+    width: '100%',
   },
   planCard: {
-    backgroundColor: '#ffffff',
-    borderRadius: 16,
-    padding: 18,
+    backgroundColor: colors.cardBg,
+    borderRadius: radii.xl,
+    padding: spacing.lg,
     borderWidth: 2,
-    borderColor: '#e2e8f0',
+    borderColor: colors.border,
     position: 'relative',
+    overflow: 'hidden',
+    ...shadows.card,
   },
   selectedPlanCard: {
-    borderColor: '#1a73e8',
-    backgroundColor: '#f0f7ff',
+    borderColor: colors.coralStrong,
+    backgroundColor: colors.cardBgMuted,
   },
-  badge: {
+  ribbon: {
     position: 'absolute',
-    top: -12,
-    right: 16,
-    backgroundColor: '#16a34a',
-    paddingHorizontal: 10,
-    paddingVertical: 3,
-    borderRadius: 12,
+    top: 0,
+    right: 0,
+    paddingHorizontal: 12,
+    paddingVertical: 4,
+    borderBottomLeftRadius: radii.md,
   },
-  badgeText: {
-    color: '#ffffff',
-    fontSize: 11,
-    fontWeight: '800',
+  ribbonText: {
+    color: colors.white,
+    fontFamily: fontFamilies.black,
+    fontSize: 10,
     letterSpacing: 0.5,
   },
   planHeader: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
+    marginTop: 8,
+  },
+  planTitleCol: {
+    flex: 1,
   },
   planTitle: {
-    fontSize: 18,
-    fontWeight: '800',
-    color: '#1e293b',
+    fontSize: 16,
+    fontFamily: fontFamilies.extraBold,
+    color: colors.text,
   },
   planPriceDetail: {
-    fontSize: 13,
-    color: '#64748b',
+    ...typography.caption,
+    fontSize: 12,
+    color: colors.subtext,
     marginTop: 2,
   },
-  planPrice: {
-    fontSize: 18,
-    fontWeight: '900',
-    color: '#1a73e8',
+  planPriceCol: {
+    alignItems: 'flex-end',
   },
-  featuresContainer: {
-    backgroundColor: '#ffffff',
-    borderRadius: 16,
-    padding: 16,
-    marginBottom: 24,
-    gap: 10,
-    borderWidth: 1,
-    borderColor: '#f1f5f9',
+  planPrice: {
+    fontSize: 16,
+    fontFamily: fontFamilies.extraBold,
+    color: colors.text,
+  },
+  selectedPlanPrice: {
+    color: colors.coralStrong,
+    fontSize: 18,
+    fontFamily: fontFamilies.black,
+  },
+  featuresCard: {
+    backgroundColor: colors.cardBg,
+    borderRadius: radii.xl,
+    padding: spacing.lg,
+    borderWidth: 1.5,
+    borderColor: colors.border,
+    marginBottom: spacing.md,
+    ...shadows.card,
+  },
+  featuresHeading: {
+    ...typography.subheading,
+    fontSize: 14,
+    fontFamily: fontFamilies.extraBold,
+    color: colors.text,
+    marginBottom: spacing.md,
   },
   featureItem: {
-    fontSize: 14,
-    color: '#334155',
-    fontWeight: '600',
-  },
-  button: {
-    backgroundColor: '#1a73e8',
-    borderRadius: 16,
-    paddingVertical: 16,
+    flexDirection: 'row',
     alignItems: 'center',
-    shadowColor: '#1a73e8',
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.25,
-    shadowRadius: 8,
-    elevation: 4,
+    gap: 10,
+    marginBottom: 10,
+  },
+  checkIcon: {
+    fontSize: 14,
+    color: colors.green,
+    fontFamily: fontFamilies.black,
+  },
+  featureText: {
+    ...typography.body,
+    fontSize: 13,
+    color: colors.text,
+    flex: 1,
+  },
+  trustLineContainer: {
+    alignItems: 'center',
+    marginBottom: spacing.lg,
+  },
+  trustLine: {
+    ...typography.caption,
+    fontSize: 12,
+    fontFamily: fontFamilies.bold,
+    color: colors.subtext,
+  },
+  ctaScale: {
+    width: '100%',
+    marginBottom: 8,
+  },
+  buttonGradient: {
+    borderRadius: radii.pill,
+    height: 52,
+    minHeight: 52,
+    justifyContent: 'center',
+    alignItems: 'center',
+    paddingHorizontal: 24,
+    ...shadows.button,
+  },
+  buttonDisabled: {
+    opacity: 0.6,
   },
   buttonText: {
-    color: '#ffffff',
-    fontWeight: '800',
-    fontSize: 17,
+    ...typography.label,
+    color: colors.white,
+    fontFamily: fontFamilies.black,
+    fontSize: 16,
   },
   cancelBtn: {
-    marginTop: 16,
-    paddingVertical: 10,
+    alignItems: 'center',
+    paddingVertical: 12,
+    minHeight: 44,
+    justifyContent: 'center',
   },
   cancelText: {
-    textAlign: 'center',
-    color: '#94a3b8',
-    fontWeight: '700',
-    fontSize: 14,
+    ...typography.caption,
+    fontSize: 13,
+    fontFamily: fontFamilies.bold,
+    color: colors.subtext,
+  },
+  limitAlertBanner: {
+    backgroundColor: '#FFF3E0',
+    borderWidth: 2,
+    borderColor: '#FFB74D',
+    borderRadius: radii.xl,
+    padding: 14,
+    marginBottom: spacing.md,
+  },
+  limitAlertTitle: {
+    fontSize: 15,
+    fontFamily: fontFamilies.black,
+    color: '#D84315',
+    marginBottom: 4,
+  },
+  limitAlertText: {
+    fontSize: 13,
+    fontFamily: fontFamilies.bold,
+    color: colors.text,
+    lineHeight: 18,
+  },
+  limitAlertSub: {
+    fontSize: 11.5,
+    fontFamily: fontFamilies.semiBold,
+    color: colors.subtext,
+    marginTop: 6,
+  },
+  parentDashBtn: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: 11,
+    paddingHorizontal: 18,
+    borderRadius: radii.pill,
+    borderWidth: 1.5,
+    borderColor: '#1E3A5F',
+    backgroundColor: 'rgba(30, 58, 95, 0.06)',
+    marginTop: 4,
+    minHeight: 44,
+  },
+  parentDashBtnText: {
+    fontSize: 13.5,
+    fontFamily: fontFamilies.extraBold,
+    color: '#1E3A5F',
   },
 });

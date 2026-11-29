@@ -1,14 +1,20 @@
 {
   "expo": {
-    "name": "mobile",
+    "name": "Kidsko",
     "slug": "mobile",
     "version": "1.0.0",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "light",
+    "splash": {
+      "image": "./assets/splash-icon.png",
+      "resizeMode": "contain",
+      "backgroundColor": "#FFF8F0"
+    },
     "ios": {
       "supportsTablet": true,
       "infoPlist": {
+        "NSCameraUsageDescription": "Kidsko needs camera access for live video calls and homework worksheet photos.",
         "NSSpeechRecognitionUsageDescription": "Kidsko needs speech recognition to understand your child's questions.",
         "NSMicrophoneUsageDescription": "Kidsko needs microphone access so your child can ask questions by voice.",
         "NSPhotoLibraryUsageDescription": "Kidsko needs photo library access so you can select homework images to upload."
@@ -16,7 +22,7 @@
     },
     "android": {
       "adaptiveIcon": {
-        "backgroundColor": "#E6F4FE",
+        "backgroundColor": "#FE6665",
         "foregroundImage": "./assets/android-icon-foreground.png",
         "backgroundImage": "./assets/android-icon-background.png",
         "monochromeImage": "./assets/android-icon-monochrome.png"
@@ -24,8 +30,7 @@
       "predictiveBackGestureEnabled": false,
       "permissions": [
         "android.permission.CAMERA",
-        "android.permission.RECORD_AUDIO",
-        "android.permission.READ_MEDIA_IMAGES"
+        "android.permission.RECORD_AUDIO"
       ],
       "package": "kidsko.ai"
     },
@@ -35,12 +40,6 @@
     "plugins": [
       "./plugins/withCleartextTraffic",
       "expo-secure-store",
-      [
-        "expo-camera",
-        {
-          "cameraPermission": "Kidsko needs camera access so your child can scan homework worksheets."
-        }
-      ],
       [
         "expo-image-picker",
         {
@@ -53,12 +52,15 @@
           "microphonePermission": "Kidsko needs microphone access so your child can ask questions by voice.",
           "speechRecognitionPermission": "Kidsko needs speech recognition to understand your child's questions."
         }
-      ]
+      ],
+      "expo-font",
+      "expo-splash-screen"
     ],
     "extra": {
       "eas": {
         "projectId": "c00f1062-0a76-43de-a818-03d22ee7ae37"
       }
-    }
+    },
+    "owner": "shk_khizar"
   }
 }

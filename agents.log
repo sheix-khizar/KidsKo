@@ -1,0 +1,173 @@
+# agents.log — KidsKo Development Session Log
+# Conversation: "Urdu Homework Study Assistance"
+# Conversation ID: 5e4e2927-43f0-4be1-9c21-f8dba1421ae2
+# Branch: dev
+# Period: 2026-11-24 to 2026-11-28
+
+================================================================================
+SESSION LOG
+================================================================================
+
+------------------------------------------------------------------------
+[2026-11-24] UI & Keyboard fixes, Parental Gate, Chat polish
+------------------------------------------------------------------------
+Issues addressed:
+  - Input boxes hiding behind keyboard (Issue 1) → KeyboardAwareView added
+  - Parent Dashboard back button exiting to chat (Issue 2) → Fixed
+  - Limit reached not showing paywall (Issue 3) → Paywall gated to parent
+  - Home screen not root on back press (Issue 4) → Fixed
+  - Student name not updating in chat (Issue 5) → Fixed
+  - Chat image preview after send (Issue 6) → Tappable fullscreen viewer
+  - Vibration on emoji + parental toggle (Issue 7) → Added
+  - Onboarding sounds and vibration (Issue 8) → Added
+  - Grade selection dropdown (Issue 9) → Fixed
+  - Mascot alignment, blinking eyes, safe area (Issue 10) → Fixed
+  - Back-to-home animation (Issue 11) → Added
+Commit: d6314b7 — Fix real-device testing issues 1-11
+
+------------------------------------------------------------------------
+[2026-11-25–26] Mascot, Onboarding, Avatars, Call Summary, Icons
+------------------------------------------------------------------------
+Issues addressed:
+  - Onboarding landing → Kids Home not Parent Dashboard (Issue 13)
+  - Avatar selection made real and functional (Issue 14)
+  - Home screen "Learn something new" topics working (Issue 15)
+  - Call summary: removed fake questions/stars, kept real minutes (Issue 16)
+  - Broken 'n glyph everywhere → replaced with crisp vector icons (Issue 17)
+Commit: 66fbaa0 — Fix real-device testing issues 13-17
+
+------------------------------------------------------------------------
+[2026-11-26] Mascot animations refined
+------------------------------------------------------------------------
+  - Grounded posture, bulbous feet, weekly voice quota display
+  - Periodic waving, multi-action expressive animations
+  - Ear twitch, wing flutter, pupil glance, head tilt
+Commits: cc06a99, 1fe9d7d, 6ad98aa
+
+------------------------------------------------------------------------
+[2026-11-26] App rename + EAS slug fix
+------------------------------------------------------------------------
+  - App display name: Kidsko
+  - EAS slug retained as "mobile" to match remote projectId
+  - Daily → Weekly limit strings updated across app
+Commits: 524f5fb, f9a393a
+
+------------------------------------------------------------------------
+[2026-11-27] Homework bucket privacy fix
+------------------------------------------------------------------------
+Problem: homework-snapshots Supabase bucket was public (anyone with URL
+could read children's homework photos).
+Fix:
+  - Bucket made PRIVATE in Supabase Dashboard
+  - Backend now returns signed URLs (10-min expiry) instead of public URLs
+  - homeworkStorage.ts, homework.ts routes updated
+Commit: 5d44460 — fix(privacy): make homework bucket private and return signed URLs only
+
+------------------------------------------------------------------------
+[2026-11-28] Forgot Password — full OTP fix
+------------------------------------------------------------------------
+Root causes found:
+  1. Backend swallowed 429/SMTP errors, returned 200 even when email failed
+  2. resend-otp used wrong Supabase API for recovery type
+  3. Mobile input had maxLength=6 but Supabase sends 8-digit OTP
+  4. No Resend button, no email typo validation, no Gmail typo check
+
+Fixes:
+  - backend/src/routes/auth.ts:
+    * forgot-password: validates email format + Gmail typos (@gmail.cm etc.)
+    * forgot-password: surfaces 429 (rate limit) and 502 (SMTP) errors
+    * resend-otp: recovery type now calls resetPasswordForEmail correctly
+  - mobile/src/screens/LoginScreen.tsx:
+    * maxLength={8}, placeholder "12345678"
+    * Resend Code button with 30s cooldown timer
+    * Client-side Gmail typo validation
+Verification: e2e test passed (8-digit OTP confirmed, reset + login succeeded)
+Commit: 10dbfbe — fix(auth): surface forgot-password errors, fix recovery resend, and support 8-digit OTP
+
+Supabase Dashboard required (not in code):
+  - Authentication → Email Templates → Reset Password → add {{ .Token }}
+  - Or: Authentication → Sign In/Providers → Email → OTP Length → change to 6
+
+------------------------------------------------------------------------
+[2026-11-28] Parental Gate — inline Forgot Password flow
+------------------------------------------------------------------------
+Problem: Parent Verification screen had no way to recover if parent
+forgot their account password. User was completely locked out.
+Fix:
+  - ParentalGate.tsx: added "Forgot password?" link
+  - Opens inline reset flow: email → OTP code → new password → creates PIN
+  - 30s resend cooldown, pre-fills known email
+  - Works for both first-time PIN setup and PIN reset flows
+Commit: db8157d — feat(parental-gate): add inline forgot-password OTP reset flow
+
+------------------------------------------------------------------------
+[2026-11-28] Global Session Expiry — app-wide auto-logout
+------------------------------------------------------------------------
+Problem: When a session expired (401) anywhere in the app (chat, call,
+account settings), the refresh token might also be invalid (e.g., after
+password reset). The app showed "Session expired" text in ChatScreen only
+and left the user stranded with no way to log back in.
+
+Why sessions expire: Supabase JWTs last 1 hour by design (industry standard).
+App uses refresh tokens to silently renew — this normally works fine.
+The issue only triggers if the refresh token is also revoked (e.g., after
+a password reset).
+
+Fix:
+  - api.ts: added setSessionExpiredHandler() / triggerSessionExpired()
+  - api.ts: fetchWithTimeout() now clears tokens and calls triggerSessionExpired()
+    when refreshSession() fails on a 401
+  - App.tsx: registers the handler → navigates to LoginScreen, clears state
+  - LoginScreen.tsx: accepts sessionNote prop → shows amber warning banner
+  - ChatScreen.tsx: removed per-screen session-expiry hacks (now handled globally)
+Files changed: api.ts, App.tsx, LoginScreen.tsx, ChatScreen.tsx
+Commit: a63bfb2 — fix(auth): global 401 auto-logout with app-wide session-expiry redirect
+
+================================================================================
+OPEN ISSUES / NOT YET DONE
+================================================================================
+
+[ ] HOSTING: No Dockerfile, no Render/CI config committed. Backend still
+    runs locally only. Render deploy settings (Option A, no Dockerfile):
+      Root dir:      backend
+      Build:         npm install --include=dev && npm run build
+      Start:         npm start
+      Health check:  /health
+      Node version:  NODE_VERSION=20
+      Env vars:      SUPABASE_URL, SUPABASE_ANON_KEY, SUPABASE_SERVICE_ROLE_KEY,
+                     GEMINI_API_KEY_DEV, GEMINI_API_KEY_PROD,
+                     UPSTASH_REDIS_REST_URL, UPSTASH_REDIS_REST_TOKEN,
+                     ADMIN_SECRET_KEY, REVENUECAT_WEBHOOK_SECRET, NODE_ENV
+
+[ ] WebSocket URL: Verify app builds wss:// (not ws://) when pointing at
+    HTTPS Render host. Check voiceSocketServer / LiveVoiceScreen URL logic.
+
+[ ] VOICE - Issue 12: voiceSocketServer.ts:149 selects `name` column
+    (wrong) → AI greets kid with wrong name. Not fixed yet.
+
+[ ] VOICE - Captions: outputAudioTranscription not set anywhere → no live
+    transcript shown on call screen. Not fixed yet.
+
+[ ] VOICE GLITCH: Silent audio glitch on real device (not emulator).
+    DIAG_AUDIO flag is still false. Investigation not committed.
+
+[ ] VIDEO: Capture loop has no timeout — can hang silently.
+
+[ ] PRODUCTION BUILD: cleartext-traffic Expo plugin still enabled.
+    Should be removed for production. eas.json has no production settings.
+
+[ ] BRANCHES: main is 133 commits behind dev. No release merge or new
+    tag since v8.
+
+[ ] issues-real-testing.md: untracked file, not committed to repo.
+
+================================================================================
+REPO STATE
+================================================================================
+Branch:         dev
+Latest commit:  a63bfb2
+Previous tag:   v8 (on main, 133 commits behind)
+Backend port:   3003 (local)
+Supabase:       Connected (URL in backend/.env)
+EAS project:    c00f1062-0a76-43de-a818-03d22ee7ae37 (owner: shk_khizar)
+App package:    kidsko.ai (Android)
