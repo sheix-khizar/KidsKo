@@ -1,4 +1,4 @@
-import { getToken } from './api';
+import { getValidToken, fetchWithTimeout } from './api';
 import { getApiUrl } from './config';
 
 export type Message = {
@@ -15,15 +15,19 @@ export type ChatResponse = {
 };
 
 export async function sendMessage(studentId: string, message: string, threadId?: string): Promise<ChatResponse> {
-  const token = await getToken();
-  const res = await fetch(`${getApiUrl()}/api/chat`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
+  const token = await getValidToken();
+  const res = await fetchWithTimeout(
+    `${getApiUrl()}/api/chat`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ studentId, message, threadId }),
     },
-    body: JSON.stringify({ studentId, message, threadId }),
-  });
+    45000
+  );
   const data = await res.json();
   if (!res.ok) {
     const err: any = new Error(data.error || 'Failed to send message');

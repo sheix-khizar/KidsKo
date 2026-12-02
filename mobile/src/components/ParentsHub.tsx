@@ -23,6 +23,8 @@ import {
   deleteStudent,
   deleteAccount,
   clearToken,
+  login,
+  saveToken,
   updateParentPassword,
   updateParentEmail,
   requestPasswordChangeOtp,
@@ -621,6 +623,19 @@ export default function ParentsHub({
         await resetPasswordWithOtp(emailToUse, trimmedOtp, newPasswordInput);
       } else {
         await confirmPasswordChangeOtp(trimmedOtp, newPasswordInput);
+      }
+      if (emailToUse) {
+        try {
+          const freshLogin = await login(emailToUse, newPasswordInput);
+          if (freshLogin?.session?.access_token) {
+            await saveToken(
+              freshLogin.session.access_token,
+              freshLogin.userId,
+              emailToUse,
+              freshLogin.session.refresh_token
+            );
+          }
+        } catch { }
       }
       setChangePasswordModalVisible(false);
       setPasswordStep('form');

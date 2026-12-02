@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { View, Text, StyleSheet, BackHandler, LogBox } from 'react-native';
+import { View, Text, StyleSheet, BackHandler, LogBox, AppState } from 'react-native';
 
 LogBox.ignoreAllLogs(true);
 import * as SplashScreen from 'expo-splash-screen';
@@ -22,7 +22,14 @@ import {
   Nunito_800ExtraBold,
   Nunito_900Black,
 } from '@expo-google-fonts/nunito';
-import { getToken, getStudents, setSessionExpiredHandler } from './src/services/api';
+import {
+  getToken,
+  getStudents,
+  setSessionExpiredHandler,
+  isInactivityExpired,
+  touchLastActive,
+  clearToken,
+} from './src/services/api';
 import { loadSavedApiUrl } from './src/services/config';
 
 // Keep native splash screen visible while JS bundle boots
@@ -104,14 +111,24 @@ export default function App() {
 
       if (isMounted) {
         if (token) {
+          const inactiveTooLong = await isInactivityExpired();
+          if (inactiveTooLong) {
+            await clearToken();
+            setActiveStudent(null);
+            setScreen('welcome');
+            return;
+          }
+          await touchLastActive();
           try {
-            const students = await getStudents();
+            const students = await getStudents(35000);
             if (students && students.length > 0) {
+              setActiveStudent(null);
               setScreen('main');
             } else {
               setScreen('onboarding');
             }
           } catch {
+            // Keep session on cold-start / network error so MainShellScreen shows Retry UI
             setScreen('main');
           }
         } else {
@@ -123,6 +140,28 @@ export default function App() {
     return () => {
       isMounted = false;
     };
+  }, []);
+
+  // Track app activity for the 3-month (90-day) inactivity timeout
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', async (nextState) => {
+      if (nextState === 'active') {
+        const token = await getToken();
+        if (!token) return;
+        const inactiveTooLong = await isInactivityExpired();
+        if (inactiveTooLong) {
+          await clearToken();
+          setActiveStudent(null);
+          setActiveThread(null);
+          setLimitBanner(null);
+          setSessionExpiredMsg('You were signed out after 3 months of inactivity. Please log in again.');
+          setScreen('login');
+        } else {
+          await touchLastActive();
+        }
+      }
+    });
+    return () => sub.remove();
   }, []);
 
   // Hardware back button on Android
@@ -295,9 +334,9 @@ export default function App() {
               setSessionExpiredMsg(null);
               resetShellToKidsHome();
               try {
-                const students = await getStudents();
+                const students = await getStudents(35000);
                 if (students && students.length > 0) {
-                  setActiveStudent(students[0]);
+                  setActiveStudent(null);
                   setScreen('main');
                 } else {
                   setScreen('onboarding');

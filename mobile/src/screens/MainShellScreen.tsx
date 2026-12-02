@@ -18,6 +18,7 @@ import {
 } from 'react-native';
 import ChatScreen from './ChatScreen';
 import HomeScreen from './HomeScreen';
+import ProfileSelectorScreen from './ProfileSelectorScreen';
 import ParentalGate from '../components/ParentalGate';
 import ParentsHub from '../components/ParentsHub';
 import * as SecureStore from 'expo-secure-store';
@@ -73,6 +74,9 @@ export default function MainShellScreen({
   const changeTab = (nextTab: TabKey) => {
     if (tab === 'parents' && nextTab !== 'parents') {
       setParentsUnlocked(false);
+      if (!activeStudent && students.length > 0) {
+        setShowProfilePicker(true);
+      }
     }
     if (nextTab === 'call') {
       isPremiumActive().then(setIsPremium).catch(() => {});
@@ -92,13 +96,15 @@ export default function MainShellScreen({
   const [students, setStudents] = useState<Student[]>(initialStudent ? [initialStudent] : []);
   const [activeStudent, setActiveStudent] = useState<Student | null>(initialStudent);
   const [loadingStudents, setLoadingStudents] = useState(!initialStudent);
+  const [studentsLoadError, setStudentsLoadError] = useState<string | null>(null);
   const [queuedTopic, setQueuedTopic] = useState<{ id: number; prompt: string } | null>(null);
   const [homeStatsRefreshKey, setHomeStatsRefreshKey] = useState(0);
 
-  // Sync student passed in immediately after onboarding / login
+  // Sync student passed in immediately after onboarding / call / transcript
   useEffect(() => {
     if (!initialStudent) return;
     setActiveStudent(initialStudent);
+    setShowProfilePicker(false);
     setStudents((prev) => {
       const idx = prev.findIndex((s) => s.id === initialStudent.id);
       if (idx === -1) return [initialStudent, ...prev];
@@ -116,6 +122,10 @@ export default function MainShellScreen({
   }, [tab, homeTransitionKey]);
 
   // Child switcher & First-run state
+  const [showProfilePicker, setShowProfilePicker] = useState<boolean>(
+    !initialStudent && !parentsInitiallyUnlocked
+  );
+  const [pickerGateVisible, setPickerGateVisible] = useState(false);
   const [showSwitcherModal, setShowSwitcherModal] = useState(false);
   const [firstRunName, setFirstRunName] = useState('');
   const [addingFirstRun, setAddingFirstRun] = useState(false);
@@ -146,21 +156,25 @@ export default function MainShellScreen({
   }, []);
 
   const loadStudentList = async (): Promise<Student[]> => {
+    setStudentsLoadError(null);
     try {
       const list = await getStudents();
       setStudents([...list]);
       if (list.length > 0) {
-        // Auto-select first child if none selected, or update activeStudent with latest data
         setActiveStudent((prev) => {
-          if (!prev) return list[0];
+          if (!prev) return null; // Let ProfileSelectorScreen prompt user to pick a profile
           return list.find((s) => s.id === prev.id) || list[0];
         });
       } else {
         setActiveStudent(null);
+        setShowProfilePicker(false);
       }
       return list;
     } catch (err: any) {
       console.warn('Failed to load students in shell:', err.message);
+      setStudentsLoadError(
+        err?.message || 'Could not reach the server. Please check your connection and try again.'
+      );
       return [];
     } finally {
       setLoadingStudents(false);
@@ -193,6 +207,25 @@ export default function MainShellScreen({
   // - On Home tab: double press within 2s to exit app
   useEffect(() => {
     const onBackPress = () => {
+      if (pickerGateVisible) {
+        return false; // Modal handles back press via onRequestClose
+      }
+      if (showProfilePicker) {
+        if (activeStudent) {
+          setShowProfilePicker(false);
+          return true;
+        }
+        const now = Date.now();
+        if (now - lastBackPressRef.current < 2000) {
+          BackHandler.exitApp();
+          return true;
+        }
+        lastBackPressRef.current = now;
+        if (Platform.OS === 'android') {
+          ToastAndroid.show('Press back again to exit', ToastAndroid.SHORT);
+        }
+        return true;
+      }
       if (showSwitcherModal) {
         setShowSwitcherModal(false);
         return true;
@@ -221,7 +254,7 @@ export default function MainShellScreen({
     };
     const backHandler = BackHandler.addEventListener('hardwareBackPress', onBackPress);
     return () => backHandler.remove();
-  }, [tab, parentsUnlocked, showSwitcherModal]);
+  }, [tab, parentsUnlocked, showSwitcherModal, showProfilePicker, pickerGateVisible, activeStudent]);
 
   // Tab change handler: re-lock parents tab whenever leaving it, refresh billing on call tab
   const handleTabSelect = (nextTab: TabKey) => {
@@ -266,8 +299,76 @@ export default function MainShellScreen({
         <View style={styles.centerContainer}>
           <Mascot size="m" />
           <ActivityIndicator size="small" color={colors.coralStrong} style={{ marginTop: 16 }} />
+          <Text style={[styles.firstRunSub, { marginTop: 12 }]}>Loading child profiles...</Text>
         </View>
       </Screen>
+    );
+  }
+
+  if (studentsLoadError && students.length === 0) {
+    return (
+      <Screen>
+        <View style={[styles.centerContainer, { paddingHorizontal: 24 }]}>
+          <Mascot size="l" style={styles.firstRunMascot} />
+          <Text style={styles.firstRunTitle}>Waking up Kidsko...</Text>
+          <Text style={styles.firstRunSub}>
+            {studentsLoadError}
+          </Text>
+          <Button
+            title="Retry"
+            onPress={() => {
+              setLoadingStudents(true);
+              loadStudentList();
+            }}
+            variant="primary"
+            style={{ width: '100%', maxWidth: 260 }}
+          />
+          <TouchableOpacity
+            style={{ marginTop: 16, padding: 8 }}
+            onPress={async () => {
+              await clearToken();
+              onLogout();
+            }}
+          >
+            <Text style={{ color: colors.subtext, fontFamily: fontFamilies.bold, fontSize: 13, textDecorationLine: 'underline' }}>
+              Sign Out / Switch Account
+            </Text>
+          </TouchableOpacity>
+        </View>
+      </Screen>
+    );
+  }
+
+  if (showProfilePicker && students.length > 0 && tab !== 'parents') {
+    const openParentDashboardFromPicker = () => {
+      setPickerGateVisible(true);
+    };
+
+    return (
+      <View style={{ flex: 1 }}>
+        <ProfileSelectorScreen
+          students={students}
+          activeStudentId={activeStudent?.id}
+          onSelectStudent={(st) => {
+            setActiveStudent(st);
+            setShowProfilePicker(false);
+            changeTab('home');
+          }}
+          onAddNewProfile={openParentDashboardFromPicker}
+          onParentAccess={openParentDashboardFromPicker}
+          onBackToActive={activeStudent ? () => setShowProfilePicker(false) : undefined}
+        />
+        <ParentalGate
+          visible={pickerGateVisible}
+          onSuccess={() => {
+            setPickerGateVisible(false);
+            setShowProfilePicker(false);
+            setParentsUnlocked(true);
+            changeTab('parents');
+          }}
+          onCancel={() => setPickerGateVisible(false)}
+        />
+      </View>
     );
   }
 
@@ -292,7 +393,7 @@ export default function MainShellScreen({
                   setQueuedTopic({ id: Date.now() + Math.random(), prompt });
                   changeTab('chat');
                 }}
-                onOpenProfile={() => setShowSwitcherModal(true)}
+                onOpenProfile={() => setShowProfilePicker(true)}
               />
             ) : (
               <KeyboardAwareView>
@@ -384,7 +485,7 @@ export default function MainShellScreen({
                 changeTab('home');
               }}
               onLimitReached={onLimitReached}
-              onSwitchStudent={() => setShowSwitcherModal(true)}
+              onSwitchStudent={() => setShowProfilePicker(true)}
             />
           ) : null}
         </View>
@@ -491,6 +592,9 @@ export default function MainShellScreen({
                   onRequestClose={() => {
                     setParentsUnlocked(false);
                     changeTab('home');
+                    if (!activeStudent && students.length > 0) {
+                      setShowProfilePicker(true);
+                    }
                   }}
                   onAccountDeleted={() => onLogout()}
                   billingVersion={billingVersion}

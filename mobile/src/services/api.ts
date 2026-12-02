@@ -10,6 +10,8 @@ const TOKEN_KEY = 'kidsko_access_token';
 const REFRESH_TOKEN_KEY = 'kidsko_refresh_token';
 const USER_ID_KEY = 'kidsko_user_id';
 const EMAIL_KEY = 'kidsko_user_email';
+const LAST_ACTIVE_KEY = 'kidsko_last_active_at';
+export const INACTIVITY_LIMIT_MS = 90 * 24 * 60 * 60 * 1000; // 3 months (90 days)
 
 // ---- Global session-expiry callback ----
 // Set by App.tsx so any failed token refresh triggers an app-wide logout
@@ -39,6 +41,32 @@ export async function saveToken(
   if (email) {
     await SecureStore.setItemAsync(EMAIL_KEY, email);
   }
+  await touchLastActive();
+}
+
+export async function touchLastActive(): Promise<void> {
+  try {
+    await SecureStore.setItemAsync(LAST_ACTIVE_KEY, String(Date.now()));
+  } catch { }
+}
+
+export async function isInactivityExpired(): Promise<boolean> {
+  try {
+    const raw = await SecureStore.getItemAsync(LAST_ACTIVE_KEY);
+    if (!raw) {
+      // First upgrade/launch with tracking enabled: start the 90-day window now
+      await touchLastActive();
+      return false;
+    }
+    const lastMs = Number(raw);
+    if (!Number.isFinite(lastMs) || lastMs <= 0) {
+      await touchLastActive();
+      return false;
+    }
+    return Date.now() - lastMs > INACTIVITY_LIMIT_MS;
+  } catch {
+    return false;
+  }
 }
 
 export async function getCurrentUserEmail(): Promise<string | null> {
@@ -46,7 +74,7 @@ export async function getCurrentUserEmail(): Promise<string | null> {
   if (cached && cached.trim()) return cached.trim();
   // Fallback: Query backend /api/auth/me to fetch email if signed in before email tracking
   try {
-    const token = await getToken();
+    const token = await getValidToken();
     if (!token) return null;
     const res = await fetchWithTimeout(`${getApiUrl()}/api/auth/me`, {
       headers: { Authorization: `Bearer ${token}` },
@@ -80,34 +108,62 @@ export async function clearToken() {
   await SecureStore.deleteItemAsync(USER_ID_KEY);
   await SecureStore.deleteItemAsync(EMAIL_KEY);
   try {
-    await SecureStore.deleteItemAsync('kidsko_custom_api_url');
+    await SecureStore.deleteItemAsync(LAST_ACTIVE_KEY);
   } catch { }
   try {
     await clearPin();
   } catch { }
 }
 
+function getJwtExpSeconds(token: string): number | null {
+  try {
+    const parts = token.split('.');
+    if (parts.length < 2) return null;
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4);
+    const decoded = typeof atob === 'function' ? atob(padded) : '';
+    if (!decoded) return null;
+    const payload = JSON.parse(decoded);
+    return typeof payload?.exp === 'number' ? payload.exp : null;
+  } catch {
+    return null;
+  }
+}
+
+function isTokenExpiringSoon(token: string, bufferSec = 120): boolean {
+  const exp = getJwtExpSeconds(token);
+  if (!exp) return false;
+  return Date.now() / 1000 >= exp - bufferSec;
+}
+
+export type RefreshResult = 'ok' | 'invalid' | 'transient';
+
 // In-flight refresh deduplication lock
-let isRefreshing = false;
-let refreshPromise: Promise<boolean> | null = null;
+let refreshInFlight: Promise<RefreshResult> | null = null;
 
 // Automatically renews expired 1-hour access token using the stored refresh token
-export async function refreshSession(): Promise<boolean> {
-  if (isRefreshing && refreshPromise) return refreshPromise;
-  isRefreshing = true;
-  refreshPromise = (async () => {
+export async function refreshSessionDetailed(): Promise<RefreshResult> {
+  if (refreshInFlight) return refreshInFlight;
+  refreshInFlight = (async (): Promise<RefreshResult> => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 35000);
     try {
       const refreshToken = await getRefreshToken();
-      if (!refreshToken) return false;
+      if (!refreshToken) return 'invalid';
 
       const res = await fetch(`${getApiUrl()}/api/auth/refresh`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ refreshToken }),
+        signal: controller.signal,
       });
 
+      if (res.status === 400 || res.status === 401) {
+        return 'invalid';
+      }
       if (!res.ok) {
-        return false;
+        // 5xx / 429 / cold-start hiccup — keep stored refresh token intact
+        return 'transient';
       }
 
       const data = await res.json();
@@ -116,24 +172,47 @@ export async function refreshSession(): Promise<boolean> {
         if (data.session.refresh_token) {
           await SecureStore.setItemAsync(REFRESH_TOKEN_KEY, data.session.refresh_token);
         }
-        return true;
+        await touchLastActive();
+        return 'ok';
       }
-      return false;
+      return 'transient';
     } catch {
-      return false;
+      // Network error or timeout — do NOT treat as revoked session
+      return 'transient';
     } finally {
-      isRefreshing = false;
-      refreshPromise = null;
+      clearTimeout(timer);
+      refreshInFlight = null;
     }
   })();
-  return refreshPromise;
+  return refreshInFlight;
 }
 
-// Helper: fetch with 12s timeout, automatic token refresh on 401, and emulator fallback
+export async function refreshSession(): Promise<boolean> {
+  return (await refreshSessionDetailed()) === 'ok';
+}
+
+export async function getValidToken(): Promise<string | null> {
+  const rawToken = await getToken();
+  if (!rawToken) return null;
+  if (isTokenExpiringSoon(rawToken)) {
+    const res = await refreshSessionDetailed();
+    if (res === 'ok') {
+      return await getToken();
+    }
+    if (res === 'invalid') {
+      await clearToken();
+      triggerSessionExpired();
+      return null;
+    }
+  }
+  return rawToken;
+}
+
+// Helper: fetch with timeout, automatic token refresh on 401, and emulator fallback
 export async function fetchWithTimeout(
   url: string,
   options: RequestInit = {},
-  timeoutMs = 12000,
+  timeoutMs = 20000,
   isRetry = false
 ): Promise<Response> {
   const controller = new AbortController();
@@ -148,10 +227,12 @@ export async function fetchWithTimeout(
       !url.includes('/api/auth/login') &&
       !url.includes('/api/auth/register') &&
       !url.includes('/api/auth/verify-otp') &&
-      !url.includes('/api/auth/refresh')
+      !url.includes('/api/auth/refresh') &&
+      !url.includes('/api/auth/forgot-password') &&
+      !url.includes('/api/auth/reset-password')
     ) {
-      const refreshed = await refreshSession();
-      if (refreshed) {
+      const refreshResult = await refreshSessionDetailed();
+      if (refreshResult === 'ok') {
         const freshToken = await getToken();
         const updatedHeaders = {
           ...(options.headers || {}),
@@ -159,9 +240,11 @@ export async function fetchWithTimeout(
         };
         return fetchWithTimeout(url, { ...options, headers: updatedHeaders }, timeoutMs, true);
       }
-      // Refresh failed — clear session and notify App.tsx to redirect to Login
-      await clearToken();
-      triggerSessionExpired();
+      if (refreshResult === 'invalid') {
+        // Refresh token genuinely invalid/revoked — clear session and redirect to Login
+        await clearToken();
+        triggerSessionExpired();
+      }
     }
 
     return res;
@@ -271,7 +354,7 @@ export async function login(email: string, password: string) {
 export type ApiStudent = { id: string; student_name: string; avatar?: string | null };
 
 export async function createStudent(studentName: string, avatar?: string) {
-  const token = await getToken();
+  const token = await getValidToken();
   const res = await fetchWithTimeout(`${getApiUrl()}/api/students`, {
     method: 'POST',
     headers: {
@@ -298,7 +381,7 @@ export async function updateStudent(
     typeof studentNameOrUpdates === 'string'
       ? { student_name: studentNameOrUpdates }
       : studentNameOrUpdates;
-  const token = await getToken();
+  const token = await getValidToken();
   const res = await fetchWithTimeout(`${getApiUrl()}/api/students/${studentId}`, {
     method: 'PATCH',
     headers: {
@@ -317,13 +400,21 @@ export async function updateStudent(
   return { ...updated, avatar: resolvedAvatar };
 }
 
-export async function getStudents() {
-  const token = await getToken();
-  const res = await fetchWithTimeout(`${getApiUrl()}/api/students`, {
-    headers: { Authorization: `Bearer ${token}` },
-  });
+export async function getStudents(timeoutMs = 35000) {
+  const token = await getValidToken();
+  const res = await fetchWithTimeout(
+    `${getApiUrl()}/api/students`,
+    {
+      headers: { Authorization: `Bearer ${token}` },
+    },
+    timeoutMs
+  );
   const data = await res.json();
-  if (!res.ok) throw new Error(data.error || 'Could not load students');
+  if (!res.ok) {
+    const err: any = new Error(data.error || 'Could not load students');
+    err.status = res.status;
+    throw err;
+  }
   const rawList = (data.students || []) as ApiStudent[];
   const enriched = await Promise.all(
     rawList.map(async (st) => {
@@ -340,7 +431,7 @@ export async function getStudents() {
 }
 
 export async function getTranscript(studentId: string) {
-  const token = await getToken();
+  const token = await getValidToken();
   const res = await fetchWithTimeout(`${getApiUrl()}/api/transcript/${studentId}`, {
     headers: { Authorization: `Bearer ${token}` },
   });
@@ -360,7 +451,7 @@ export type ChatThreadSummary = {
 };
 
 export async function getChatThreads(studentId: string): Promise<ChatThreadSummary[]> {
-  const token = await getToken();
+  const token = await getValidToken();
   const res = await fetchWithTimeout(`${getApiUrl()}/api/chat/threads?studentId=${studentId}&limit=30`, {
     headers: { Authorization: `Bearer ${token}` },
   });
@@ -379,7 +470,7 @@ export type StudentMemoryData = {
 };
 
 export async function getStudentMemory(studentId: string): Promise<StudentMemoryData> {
-  const token = await getToken();
+  const token = await getValidToken();
   const res = await fetchWithTimeout(`${getApiUrl()}/api/students/${studentId}/memory`, {
     headers: { Authorization: `Bearer ${token}` },
   });
@@ -392,7 +483,7 @@ export async function updateStudentMemory(
   studentId: string,
   updates: { enabled?: boolean; preferredName?: string | null; facts?: string[] }
 ): Promise<StudentMemoryData> {
-  const token = await getToken();
+  const token = await getValidToken();
   const res = await fetchWithTimeout(`${getApiUrl()}/api/students/${studentId}/memory`, {
     method: 'PUT',
     headers: {
@@ -407,7 +498,7 @@ export async function updateStudentMemory(
 }
 
 export async function clearStudentMemory(studentId: string): Promise<{ success: boolean; studentId: string }> {
-  const token = await getToken();
+  const token = await getValidToken();
   const res = await fetchWithTimeout(`${getApiUrl()}/api/students/${studentId}/memory`, {
     method: 'DELETE',
     headers: { Authorization: `Bearer ${token}` },
@@ -419,7 +510,7 @@ export async function clearStudentMemory(studentId: string): Promise<{ success: 
 
 // Category 2 Phase 1: Delete child profile permanently
 export async function deleteStudent(studentId: string): Promise<{ success: boolean; deletedStudentId: string }> {
-  const token = await getToken();
+  const token = await getValidToken();
   const res = await fetchWithTimeout(`${getApiUrl()}/api/students/${studentId}`, {
     method: 'DELETE',
     headers: { Authorization: `Bearer ${token}` },
@@ -434,7 +525,7 @@ export async function recordVoiceCallStars(
   studentId: string,
   durationSeconds: number
 ): Promise<{ starsEarned: number; totalVoiceStars?: number }> {
-  const token = await getToken();
+  const token = await getValidToken();
   const res = await fetchWithTimeout(`${getApiUrl()}/api/students/${studentId}/voice-complete`, {
     method: 'POST',
     headers: {
@@ -475,7 +566,7 @@ export async function getVoiceEligibility(): Promise<{
   minutesRemaining: number;
   reason?: string;
 }> {
-  const token = await getToken();
+  const token = await getValidToken();
   const res = await fetchWithTimeout(`${getApiUrl()}/api/auth/voice-eligibility`, {
     headers: { Authorization: `Bearer ${token}` },
   });
@@ -490,7 +581,7 @@ export async function getVoiceEligibility(): Promise<{
 }
 
 export async function getStudentActivity(studentId: string): Promise<StudentActivityData> {
-  const token = await getToken();
+  const token = await getValidToken();
   const res = await fetchWithTimeout(`${getApiUrl()}/api/students/${studentId}/activity`, {
     headers: { Authorization: `Bearer ${token}` },
   });
@@ -501,7 +592,7 @@ export async function getStudentActivity(studentId: string): Promise<StudentActi
 
 // Enforce Chat Retention pruning
 export async function pruneChatRetention(retentionDays: number): Promise<{ success: boolean; prunedCount: number }> {
-  const token = await getToken();
+  const token = await getValidToken();
   const res = await fetchWithTimeout(`${getApiUrl()}/api/chat/retention/prune`, {
     method: 'POST',
     headers: {
@@ -517,7 +608,7 @@ export async function pruneChatRetention(retentionDays: number): Promise<{ succe
 
 // Category 2: Delete parent account & all family records (App Store Guideline 5.1.1 compliant)
 export async function deleteAccount(password: string): Promise<{ success: boolean; message: string }> {
-  const token = await getToken();
+  const token = await getValidToken();
   const res = await fetchWithTimeout(`${getApiUrl()}/api/auth/account`, {
     method: 'DELETE',
     headers: {
@@ -533,7 +624,7 @@ export async function deleteAccount(password: string): Promise<{ success: boolea
 
 // Update parent account password
 export async function updateParentPassword(currentPassword: string, newPassword: string): Promise<{ success: boolean; message: string }> {
-  const token = await getToken();
+  const token = await getValidToken();
   const res = await fetchWithTimeout(`${getApiUrl()}/api/auth/password`, {
     method: 'PUT',
     headers: {
@@ -549,7 +640,7 @@ export async function updateParentPassword(currentPassword: string, newPassword:
 
 // Update parent account email
 export async function updateParentEmail(password: string, newEmail: string): Promise<{ success: boolean; email: string; message: string }> {
-  const token = await getToken();
+  const token = await getValidToken();
   const res = await fetchWithTimeout(`${getApiUrl()}/api/auth/email`, {
     method: 'PUT',
     headers: {
@@ -568,7 +659,7 @@ export async function updateParentEmail(password: string, newEmail: string): Pro
 
 // Request OTP to change parent password
 export async function requestPasswordChangeOtp(currentPassword: string, newPassword: string): Promise<{ success: boolean; message: string }> {
-  const token = await getToken();
+  const token = await getValidToken();
   const res = await fetchWithTimeout(`${getApiUrl()}/api/auth/password/request-otp`, {
     method: 'POST',
     headers: {
@@ -584,7 +675,7 @@ export async function requestPasswordChangeOtp(currentPassword: string, newPassw
 
 // Confirm OTP to change parent password
 export async function confirmPasswordChangeOtp(otpToken: string, newPassword: string): Promise<{ success: boolean; message: string }> {
-  const token = await getToken();
+  const token = await getValidToken();
   const res = await fetchWithTimeout(`${getApiUrl()}/api/auth/password/confirm-otp`, {
     method: 'POST',
     headers: {
@@ -600,7 +691,7 @@ export async function confirmPasswordChangeOtp(otpToken: string, newPassword: st
 
 // Request OTP to change parent email
 export async function requestEmailChangeOtp(password: string, newEmail: string): Promise<{ success: boolean; message: string }> {
-  const token = await getToken();
+  const token = await getValidToken();
   const res = await fetchWithTimeout(`${getApiUrl()}/api/auth/email/request-otp`, {
     method: 'POST',
     headers: {
@@ -616,7 +707,7 @@ export async function requestEmailChangeOtp(password: string, newEmail: string):
 
 // Confirm OTP to change parent email
 export async function confirmEmailChangeOtp(newEmail: string, otpToken: string): Promise<{ success: boolean; email: string; message: string }> {
-  const token = await getToken();
+  const token = await getValidToken();
   const res = await fetchWithTimeout(`${getApiUrl()}/api/auth/email/confirm-otp`, {
     method: 'POST',
     headers: {

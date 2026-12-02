@@ -20,6 +20,7 @@ import {
 } from '../services/pinService';
 import {
   login,
+  saveToken,
   getCurrentUserEmail,
   forgotPassword,
   resetPasswordWithOtp,
@@ -196,7 +197,15 @@ export default function ParentalGate({ visible, onSuccess, onCancel }: Props) {
     setErrorMsg(null);
     try {
       const email = (await getCurrentUserEmail()) || 'test@kidsko.ai';
-      await login(email, passwordInput.trim());
+      const loginRes = await login(email, passwordInput.trim());
+      if (loginRes?.session?.access_token) {
+        await saveToken(
+          loginRes.session.access_token,
+          loginRes.userId,
+          email,
+          loginRes.session.refresh_token
+        );
+      }
       // Password verified!
       setPasswordInput('');
       setPin('');
@@ -247,15 +256,23 @@ export default function ParentalGate({ visible, onSuccess, onCancel }: Props) {
       setErrorMsg('Please enter the verification code from your email');
       return;
     }
-    if (resetNewPassword.length < 6) {
-      setErrorMsg('New password must be at least 6 characters');
+    if (resetNewPassword.length < 8) {
+      setErrorMsg('New password must be at least 8 characters');
       return;
     }
     setLoading(true);
     setErrorMsg(null);
     try {
       await resetPasswordWithOtp(trimmedEmail, trimmedOtp, resetNewPassword);
-      await login(trimmedEmail, resetNewPassword);
+      const loginRes = await login(trimmedEmail, resetNewPassword);
+      if (loginRes?.session?.access_token) {
+        await saveToken(
+          loginRes.session.access_token,
+          loginRes.userId,
+          trimmedEmail,
+          loginRes.session.refresh_token
+        );
+      }
       setResetOtp('');
       setResetNewPassword('');
       setPasswordInput('');
@@ -388,7 +405,7 @@ export default function ParentalGate({ visible, onSuccess, onCancel }: Props) {
                   />
                   <TextInput
                     style={[styles.passwordInput, !!errorMsg && styles.inputError]}
-                    placeholder="New password (min 6 chars)"
+                    placeholder="New password (min 8 chars)"
                     placeholderTextColor="rgba(255,255,255,0.4)"
                     secureTextEntry
                     autoCapitalize="none"

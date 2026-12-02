@@ -1,6 +1,6 @@
 import { createAudioPlayer, setAudioModeAsync } from 'expo-audio';
 import { ExpoSpeechRecognitionModule } from 'expo-speech-recognition';
-import { getToken } from './api';
+import { getValidToken } from './api';
 import { getWsUrl } from './config';
 
 // ---------------------------------------------------------------------------
@@ -147,7 +147,7 @@ export class VoiceSession {
   }
 
   async start(callbacks: VoiceCallbacks, studentId?: string) {
-    const token = await getToken();
+    const token = await getValidToken();
     if (!token) {
       callbacks.onError('Not authenticated');
       return;
