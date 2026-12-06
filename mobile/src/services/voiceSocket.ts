@@ -6,7 +6,7 @@ import { getWsUrl } from './config';
 // ---------------------------------------------------------------------------
 // Audio diagnostics toggle. Set to true if low-level playback troubleshooting is needed.
 // ---------------------------------------------------------------------------
-const DIAG_AUDIO = false;
+const DIAG_AUDIO = true;
 let diagSegmentCounter = 0;
 
 function diagNextSegmentId(): number {
