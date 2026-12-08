@@ -65,6 +65,17 @@ const INITIAL_BUFFER_BYTES = 14400;
 // ~1.2s chunk buffer = 57600 bytes -> unifies turn chunks into single smooth WAV tracks
 const CHUNK_BUFFER_BYTES = 57600;
 
+const MAX_SEGMENT_RETRIES = 2;
+const SEGMENT_START_STALL_MS = 1500;
+const SEGMENT_RETRY_DELAY_MS = 80;
+const TURN_FINISH_WATCHDOG_MS = 4000;
+
+export type VoiceSessionOptions = {
+  segmentStartStallMs?: number;
+  retryDelayMs?: number;
+  turnFinishWatchdogMs?: number;
+};
+
 function createWavBase64(pcmBinary: string): string {
   const pcmBytesLength = pcmBinary.length;
   const header = new ArrayBuffer(44);
@@ -103,6 +114,7 @@ export class VoiceSession {
   private ws: WebSocket | null = null;
   private activePlayer: any = null;
   private preloadedNextPlayer: any = null;
+  private preloadedNextUri: string | null = null;
   private callbacks: VoiceCallbacks | null = null;
   private speechSubscriptions: any[] = [];
   private lastSentTranscript = '';
@@ -111,22 +123,40 @@ export class VoiceSession {
   private pendingSpeechRestart = false;
   private speechSilenceTimer: any = null;
   private thinkingWatchdogTimer: any = null;
+  private segmentStartTimer: any = null;
+  private retryTimer: any = null;
+  private turnFinishWatchdogTimer: any = null;
   private currentTurnId = 0;
+  private playbackGeneration = 0;
 
   // Streaming Audio Queue State
   private audioQueue: string[] = [];
   private accumulatedPcmBinary = '';
+  private currentSegmentUri: string | null = null;
+  private currentSegmentRetries = 0;
+  private currentSegmentStartedPlaying = false;
   private hasStartedPlayback = false;
   private isPlayingQueue = false;
   private receivedChunkCount = 0;
   private isTurnComplete = false;
   private hasLoggedPlaybackStart = false;
 
+  // Timing config (overridable in unit tests)
+  private readonly segmentStartStallMs: number;
+  private readonly retryDelayMs: number;
+  private readonly turnFinishWatchdogMs: number;
+
   // Diagnostic Timers & Handoff Metrics
   private promptSentTime = 0;
   private firstChunkTime = 0;
   private lastSegmentFinishTime = 0;
   private currentSegmentPreloadTime = 0;
+
+  constructor(options: VoiceSessionOptions = {}) {
+    this.segmentStartStallMs = options.segmentStartStallMs ?? SEGMENT_START_STALL_MS;
+    this.retryDelayMs = options.retryDelayMs ?? SEGMENT_RETRY_DELAY_MS;
+    this.turnFinishWatchdogMs = options.turnFinishWatchdogMs ?? TURN_FINISH_WATCHDOG_MS;
+  }
 
   getLastTranscript(): string {
     return this.lastSentTranscript;
@@ -209,7 +239,7 @@ export class VoiceSession {
               this.flushBufferedPcmToQueue();
               if (!this.isPlayingQueue) {
                 this.playNextAudioSegment();
-              } else if (!this.preloadedNextPlayer) {
+              } else if (this.currentSegmentStartedPlaying && !this.preloadedNextPlayer) {
                 this.preloadNextSegment();
               }
             }
@@ -241,8 +271,13 @@ export class VoiceSession {
             this.startAudioQueuePlayback();
           } else if (!this.isPlayingQueue) {
             this.playNextAudioSegment();
-          } else if (!this.preloadedNextPlayer) {
+          } else if (this.currentSegmentStartedPlaying && !this.preloadedNextPlayer) {
             this.preloadNextSegment();
+          }
+
+          // Conservative watchdog: recover if server finished turn and nothing is actively playing
+          if (this.isPlayingQueue && !this.currentSegmentStartedPlaying) {
+            this.armTurnFinishWatchdog();
           }
         } else if (msg.type === 'text') {
           callbacks.onTranscript?.(msg.data);
@@ -325,29 +360,53 @@ export class VoiceSession {
     }, timeoutMs);
   }
 
+  private clearPlaybackTimers() {
+    if (this.segmentStartTimer) {
+      clearTimeout(this.segmentStartTimer);
+      this.segmentStartTimer = null;
+    }
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
+    if (this.turnFinishWatchdogTimer) {
+      clearTimeout(this.turnFinishWatchdogTimer);
+      this.turnFinishWatchdogTimer = null;
+    }
+  }
+
+  private safeRemovePlayer(player: any) {
+    if (!player) return;
+    try {
+      player.remove();
+    } catch { }
+  }
+
   private stopAudioPlayback() {
     if (this.activePlayer || this.preloadedNextPlayer || this.audioQueue.length > 0 || this.isPlayingQueue) {
       console.log('[Mobile Turn Interrupted]: Discarding queued audio and stopping active/preloaded players.');
     }
     diagLog('stopAudioPlayback() called');
+    this.playbackGeneration++;
+    this.clearPlaybackTimers();
     this.audioQueue = [];
     this.accumulatedPcmBinary = '';
+    this.currentSegmentUri = null;
+    this.currentSegmentRetries = 0;
+    this.currentSegmentStartedPlaying = false;
+    this.preloadedNextUri = null;
     this.hasStartedPlayback = false;
     this.isPlayingQueue = false;
     this.lastSegmentFinishTime = 0;
     this.currentSegmentPreloadTime = 0;
 
     if (this.activePlayer) {
-      try {
-        this.activePlayer.remove();
-      } catch { }
+      this.safeRemovePlayer(this.activePlayer);
       this.activePlayer = null;
     }
 
     if (this.preloadedNextPlayer) {
-      try {
-        this.preloadedNextPlayer.remove();
-      } catch { }
+      this.safeRemovePlayer(this.preloadedNextPlayer);
       this.preloadedNextPlayer = null;
     }
   }
@@ -547,19 +606,24 @@ export class VoiceSession {
     this.playNextAudioSegment();
   }
 
+  private configurePlayer(player: any) {
+    try {
+      player.volume = 1.0;
+      if (typeof (player as any).setPlaybackRate === 'function') (player as any).setPlaybackRate(1.0);
+      else if (typeof (player as any).setRate === 'function') (player as any).setRate(1.0);
+      else (player as any).playbackRate = 1.0;
+    } catch { }
+  }
+
   private preloadNextSegment() {
-    if (this.preloadedNextPlayer || this.audioQueue.length === 0) return;
+    if (!this.currentSegmentStartedPlaying || this.preloadedNextPlayer || this.audioQueue.length === 0) return;
 
     const nextSegmentUri = this.audioQueue.shift()!;
     try {
       const player = createAudioPlayer({ uri: nextSegmentUri });
-      try {
-        player.volume = 1.0;
-        if (typeof (player as any).setPlaybackRate === 'function') (player as any).setPlaybackRate(1.0);
-        else if (typeof (player as any).setRate === 'function') (player as any).setRate(1.0);
-        else (player as any).playbackRate = 1.0;
-      } catch { }
+      this.configurePlayer(player);
       this.preloadedNextPlayer = player;
+      this.preloadedNextUri = nextSegmentUri;
       this.currentSegmentPreloadTime = Date.now();
     } catch (err) {
       console.error('[Mobile Audio Preload Error]: Could not pre-create audio player:', err);
@@ -567,50 +631,165 @@ export class VoiceSession {
     }
   }
 
+  private finishTurnPlayback() {
+    this.playbackGeneration++;
+    this.clearPlaybackTimers();
+    if (this.activePlayer) {
+      this.safeRemovePlayer(this.activePlayer);
+      this.activePlayer = null;
+    }
+    if (this.preloadedNextPlayer) {
+      this.safeRemovePlayer(this.preloadedNextPlayer);
+      this.preloadedNextPlayer = null;
+    }
+    this.preloadedNextUri = null;
+    this.audioQueue = [];
+    this.accumulatedPcmBinary = '';
+    this.currentSegmentUri = null;
+    this.currentSegmentRetries = 0;
+    this.currentSegmentStartedPlaying = false;
+    this.isPlayingQueue = false;
+
+    const playbackEndTime = Date.now();
+    const totalTurnTime = this.promptSentTime > 0 ? playbackEndTime - this.promptSentTime : 0;
+    console.log(`[Mobile Audio] Playback finished: +${totalTurnTime} ms after prompt sent. Session remains WAITING FOR NEXT USER TURN.`);
+    this.promptSentTime = 0;
+    this.lastSentTranscript = '';
+    this.callbacks?.onStateChange?.('listening');
+
+    // Trigger speech recognition restart after Kidsko has finished speaking
+    this.pendingSpeechRestart = false;
+    console.log('[SpeechRec Lifecycle]: Playback finished -> Triggering speech recognition restart for next user turn...');
+    this.restartSpeechRecognition();
+  }
+
+  private armTurnFinishWatchdog() {
+    if (!this.isSessionActive || !this.isTurnComplete || this.turnFinishWatchdogTimer) return;
+    const turnId = this.currentTurnId;
+    this.turnFinishWatchdogTimer = setTimeout(() => {
+      this.turnFinishWatchdogTimer = null;
+      if (
+        !this.isSessionActive ||
+        turnId !== this.currentTurnId ||
+        !this.isTurnComplete ||
+        this.currentSegmentStartedPlaying
+      ) {
+        return;
+      }
+      console.warn(
+        `[Mobile Audio Watchdog] Turn complete but no audio played for ${this.turnFinishWatchdogMs}ms -> finishing turn & restarting mic.`
+      );
+      this.finishTurnPlayback();
+    }, this.turnFinishWatchdogMs);
+  }
+
+  private scheduleRetryOrSkip(segmentUri: string, turnId: number) {
+    if (!this.isSessionActive || turnId !== this.currentTurnId) return;
+
+    if (this.currentSegmentRetries < MAX_SEGMENT_RETRIES) {
+      this.currentSegmentRetries += 1;
+      console.warn(
+        `[Mobile Audio Retry] Recreating player (attempt ${this.currentSegmentRetries}/${MAX_SEGMENT_RETRIES})`
+      );
+      if (this.isTurnComplete) {
+        this.armTurnFinishWatchdog();
+      }
+      if (this.retryTimer) clearTimeout(this.retryTimer);
+      this.retryTimer = setTimeout(() => {
+        this.retryTimer = null;
+        if (!this.isSessionActive || turnId !== this.currentTurnId) return;
+        this.playSegmentWithRetry(segmentUri);
+      }, this.retryDelayMs);
+    } else {
+      console.warn(`[Mobile Audio Skip] Skipping unplayable segment after ${MAX_SEGMENT_RETRIES} retries.`);
+      this.currentSegmentUri = null;
+      this.currentSegmentRetries = 0;
+      this.playNextAudioSegment();
+    }
+  }
+
+  private handleActivePlayerFailure(failedPlayer: any, segmentUri: string, turnId: number, gen: number) {
+    if (
+      gen !== this.playbackGeneration ||
+      turnId !== this.currentTurnId ||
+      !this.isSessionActive ||
+      this.activePlayer !== failedPlayer
+    ) {
+      return;
+    }
+    this.playbackGeneration++;
+    if (this.segmentStartTimer) {
+      clearTimeout(this.segmentStartTimer);
+      this.segmentStartTimer = null;
+    }
+    this.activePlayer = null;
+    this.currentSegmentStartedPlaying = false;
+    this.safeRemovePlayer(failedPlayer);
+    this.scheduleRetryOrSkip(segmentUri, turnId);
+  }
+
   private playNextAudioSegment() {
     let playerToPlay: any = null;
+    let segmentUri: string | null = null;
     const isPreloaded = !!this.preloadedNextPlayer;
 
     if (isPreloaded) {
       playerToPlay = this.preloadedNextPlayer;
+      segmentUri = this.preloadedNextUri;
       this.preloadedNextPlayer = null;
+      this.preloadedNextUri = null;
     } else if (this.audioQueue.length > 0) {
-      const nextSegmentUri = this.audioQueue.shift()!;
-      try {
-        playerToPlay = createAudioPlayer({ uri: nextSegmentUri });
-        try {
-          playerToPlay.volume = 1.0;
-          if (typeof (playerToPlay as any).setPlaybackRate === 'function') (playerToPlay as any).setPlaybackRate(1.0);
-          else if (typeof (playerToPlay as any).setRate === 'function') (playerToPlay as any).setRate(1.0);
-          else (playerToPlay as any).playbackRate = 1.0;
-        } catch { }
-      } catch (err) {
-        console.error('[Mobile Playback Error]: Exception playing WAV segment:', err);
-      }
+      segmentUri = this.audioQueue.shift()!;
     }
 
-    if (!playerToPlay) {
-      this.isPlayingQueue = false;
+    if (!segmentUri && !playerToPlay) {
       if (this.isTurnComplete) {
-        const playbackEndTime = Date.now();
-        const totalTurnTime = this.promptSentTime > 0 ? playbackEndTime - this.promptSentTime : 0;
-        console.log(`[Mobile Audio] Playback finished: +${totalTurnTime} ms after prompt sent. Session remains WAITING FOR NEXT USER TURN.`);
-        this.promptSentTime = 0;
-        this.lastSentTranscript = '';
-        this.callbacks?.onStateChange?.('listening');
-
-        // Trigger speech recognition restart after Kidsko has finished speaking
-        this.pendingSpeechRestart = false;
-        console.log('[SpeechRec Lifecycle]: Playback finished -> Triggering speech recognition restart for next user turn...');
-        this.restartSpeechRecognition();
+        this.finishTurnPlayback();
       } else {
+        this.isPlayingQueue = false;
         console.log('[Mobile Audio Stream]: Queue emptied mid-stream, awaiting next audio chunk...');
       }
       return;
     }
 
+    this.currentSegmentUri = segmentUri || '';
+    this.currentSegmentRetries = 0;
+    this.playSegmentWithRetry(this.currentSegmentUri, playerToPlay, isPreloaded);
+  }
+
+  private playSegmentWithRetry(segmentUri: string, preloadedPlayer?: any, isPreloaded = false) {
+    if (!this.isSessionActive) {
+      this.safeRemovePlayer(preloadedPlayer);
+      return;
+    }
+
+    if (this.segmentStartTimer) {
+      clearTimeout(this.segmentStartTimer);
+      this.segmentStartTimer = null;
+    }
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
+
+    const turnId = this.currentTurnId;
+    this.playbackGeneration++;
+    const gen = this.playbackGeneration;
+    this.currentSegmentStartedPlaying = false;
     this.isPlayingQueue = true;
     this.callbacks?.onStateChange?.('speaking');
+
+    let playerToPlay: any = preloadedPlayer || null;
+    if (!playerToPlay) {
+      try {
+        playerToPlay = createAudioPlayer({ uri: segmentUri });
+        this.configurePlayer(playerToPlay);
+      } catch (err) {
+        console.error('[Mobile Playback Error]: Exception creating audio player:', err);
+        this.scheduleRetryOrSkip(segmentUri, turnId);
+        return;
+      }
+    }
 
     if (!this.hasLoggedPlaybackStart) {
       this.hasLoggedPlaybackStart = true;
@@ -627,49 +806,131 @@ export class VoiceSession {
     diagLog(`seg#${diagSeg} created preloaded=${isPreloaded} queueLeft=${this.audioQueue.length}`, diagSnapshot(playerToPlay));
 
     playerToPlay.addListener('playbackStatusUpdate', (status: any) => {
+      if (
+        gen !== this.playbackGeneration ||
+        turnId !== this.currentTurnId ||
+        !this.isSessionActive ||
+        this.activePlayer !== playerToPlay
+      ) {
+        return;
+      }
+
       if (DIAG_AUDIO) {
         try {
           diagLog(`seg#${diagSeg} status`, JSON.stringify(status));
         } catch { }
       }
-      if (status.didJustFinish) {
+
+      if (status?.error) {
+        console.warn(`[Mobile Audio Error] seg#${diagSeg}:`, status.error);
+        this.handleActivePlayerFailure(playerToPlay, segmentUri, turnId, gen);
+        return;
+      }
+
+      if (status?.didJustFinish) {
         this.lastSegmentFinishTime = Date.now();
+        this.playbackGeneration++;
+        if (this.segmentStartTimer) {
+          clearTimeout(this.segmentStartTimer);
+          this.segmentStartTimer = null;
+        }
+        if (this.turnFinishWatchdogTimer) {
+          clearTimeout(this.turnFinishWatchdogTimer);
+          this.turnFinishWatchdogTimer = null;
+        }
         const finishedPlayer = playerToPlay;
         if (this.activePlayer === finishedPlayer) {
           this.activePlayer = null;
         }
+        this.currentSegmentUri = null;
+        this.currentSegmentRetries = 0;
+        this.currentSegmentStartedPlaying = false;
 
-        // ⚡ Seamless Handoff: Start playing the next preloaded segment IMMEDIATELY
+        // Seamless Handoff: Start playing the next segment immediately
         this.playNextAudioSegment();
 
         // Asynchronously cleanup native player after next segment has started
         setTimeout(() => {
-          try {
-            finishedPlayer.remove();
-          } catch { }
+          this.safeRemovePlayer(finishedPlayer);
         }, 50);
+        return;
+      }
+
+      if (status?.playing) {
+        if (this.turnFinishWatchdogTimer) {
+          clearTimeout(this.turnFinishWatchdogTimer);
+          this.turnFinishWatchdogTimer = null;
+        }
+        if (this.segmentStartTimer) {
+          clearTimeout(this.segmentStartTimer);
+          this.segmentStartTimer = null;
+        }
+        if (!this.currentSegmentStartedPlaying) {
+          this.currentSegmentStartedPlaying = true;
+          this.preloadNextSegment();
+        }
+      } else if (this.isTurnComplete && !this.currentSegmentStartedPlaying) {
+        this.armTurnFinishWatchdog();
       }
     });
 
-    playerToPlay.play();
+    try {
+      playerToPlay.play();
+    } catch (err) {
+      console.warn(`[Mobile Audio Error] seg#${diagSeg} play() threw:`, err);
+      this.handleActivePlayerFailure(playerToPlay, segmentUri, turnId, gen);
+      return;
+    }
 
     if (DIAG_AUDIO) {
       diagLog(`seg#${diagSeg} play() called`, diagSnapshot(playerToPlay));
-      setTimeout(() => diagLog(`seg#${diagSeg} +400ms after play()`, diagSnapshot(playerToPlay)), 400);
-      setTimeout(() => diagLog(`seg#${diagSeg} +1500ms after play()`, diagSnapshot(playerToPlay)), 1500);
+      setTimeout(() => {
+        if (gen === this.playbackGeneration && this.isSessionActive) {
+          diagLog(`seg#${diagSeg} +400ms after play()`, diagSnapshot(playerToPlay));
+        }
+      }, 400);
+      setTimeout(() => {
+        if (gen === this.playbackGeneration && this.isSessionActive) {
+          diagLog(`seg#${diagSeg} +1500ms after play()`, diagSnapshot(playerToPlay));
+        }
+      }, 1500);
     }
 
-    // Clean up previous player asynchronously after new player has started playing
+    // Stall guard: if player still hasn't started playing after ~1.5s, remove and recreate (up to 2 retries)
+    this.segmentStartTimer = setTimeout(() => {
+      this.segmentStartTimer = null;
+      if (
+        gen !== this.playbackGeneration ||
+        turnId !== this.currentTurnId ||
+        !this.isSessionActive ||
+        this.activePlayer !== playerToPlay ||
+        this.currentSegmentStartedPlaying
+      ) {
+        return;
+      }
+      if (playerToPlay?.playing === true) {
+        this.currentSegmentStartedPlaying = true;
+        if (this.turnFinishWatchdogTimer) {
+          clearTimeout(this.turnFinishWatchdogTimer);
+          this.turnFinishWatchdogTimer = null;
+        }
+        this.preloadNextSegment();
+        return;
+      }
+      console.warn(`[Mobile Audio Stall] seg#${diagSeg} not playing after ${this.segmentStartStallMs}ms -> retrying.`);
+      this.handleActivePlayerFailure(playerToPlay, segmentUri, turnId, gen);
+    }, this.segmentStartStallMs);
+
+    if (this.isTurnComplete && !this.currentSegmentStartedPlaying) {
+      this.armTurnFinishWatchdog();
+    }
+
+    // Clean up previous player asynchronously after new player has started
     if (previousPlayer && previousPlayer !== playerToPlay) {
       setTimeout(() => {
-        try {
-          previousPlayer.remove();
-        } catch { }
+        this.safeRemovePlayer(previousPlayer);
       }, 50);
     }
-
-    // ⚡ Immediately preload the NEXT segment player in background while current segment plays
-    this.preloadNextSegment();
   }
 
   async end() {
