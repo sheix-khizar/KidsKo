@@ -10,10 +10,16 @@ type MockPlayer = {
   playing: boolean;
   isLoaded: boolean;
   playCalls: number;
+  pauseCalls: number;
+  replaceCalls: number;
   removeCalls: number;
+  releaseCalls: number;
   listeners: ListenerFn[];
   play: () => void;
+  pause: () => void;
+  replace: (source: { uri: string }) => void;
   remove: () => void;
+  release: () => void;
   addListener: (event: string, cb: ListenerFn) => { remove: () => void };
   emitStatus: (status: any) => void;
 };
@@ -43,13 +49,30 @@ function createMockPlayer(opts: { uri: string }): MockPlayer {
     playing: false,
     isLoaded: false,
     playCalls: 0,
+    pauseCalls: 0,
+    replaceCalls: 0,
     removeCalls: 0,
+    releaseCalls: 0,
     listeners: [],
     play() {
       this.playCalls += 1;
     },
+    pause() {
+      this.pauseCalls += 1;
+      this.playing = false;
+    },
+    replace(source: { uri: string }) {
+      this.replaceCalls += 1;
+      this.uri = source.uri;
+      this.playing = false;
+      this.isLoaded = false;
+    },
     remove() {
       this.removeCalls += 1;
+      this.playing = false;
+    },
+    release() {
+      this.releaseCalls += 1;
       this.playing = false;
     },
     addListener(event: string, cb: ListenerFn) {
@@ -188,7 +211,7 @@ function pushTurnComplete() {
   });
 }
 
-async function testErrorStatusRetriesAndPreloadsOnlyWhenPlaying() {
+async function testSinglePlayerReuseErrorRetryAndRelease() {
   resetHarness();
   const states: string[] = [];
   const session = new VoiceSession({
@@ -208,46 +231,47 @@ async function testErrorStatusRetriesAndPreloadsOnlyWhenPlaying() {
     'student-1'
   );
 
-  // Chunk 1 starts playback (14400 bytes), Chunk 2 queues 1 distinct segment (57600 bytes)
+  // Chunk 1 starts seg 1 ('A'), Chunk 2 queues seg 2 ('B')
   pushAudioChunk(14400, 'A');
   pushAudioChunk(57600, 'B');
 
   assert(
     createdPlayers.length === 1,
-    'Test 1: Does NOT preload seg 2 before seg 1 starts playing (only 1 player created)'
+    'Test 1: Creates only 1 AudioPlayer (no concurrent preload player)'
   );
   const p1 = createdPlayers[0];
   assert(p1.playCalls === 1, 'Test 1: seg 1 play() called once');
 
-  // Player 1 fails with MediaCodecAudioRenderer error
+  // Player 1 fails with MediaCodecAudioRenderer error -> must call BOTH remove() and release()
   p1.emitStatus({ playing: false, isLoaded: false, error: 'MediaCodecAudioRenderer error' });
-  assert(p1.removeCalls === 1, 'Test 1: Failed player 1 is removed immediately');
-
-  await waitFor(() => createdPlayers.length >= 2);
-  assert(createdPlayers.length === 2, 'Test 1: Retry creates a replacement player for seg 1');
-  const p2 = createdPlayers[1];
-  assert(p2.uri === p1.uri && p2.playCalls === 1, 'Test 1: Retried player uses same seg 1 URI');
   assert(
-    createdPlayers.length === 2,
-    'Test 1: Still does not preload seg 2 until retried player confirms playing'
+    p1.removeCalls === 1 && p1.releaseCalls === 1,
+    'Test 1: Failed player 1 calls remove() and release() immediately'
   );
 
-  // Player 2 starts playing -> NOW seg 2 must be preloaded
-  p2.emitStatus({ playing: true, isLoaded: true, error: null });
-  assert(createdPlayers.length === 3, 'Test 1: Preloads seg 2 once current player is playing');
-  const p3 = createdPlayers[2];
-  assert(p3.uri !== p1.uri && p3.playCalls === 0, 'Test 1: Preloaded seg 2 does not play prematurely');
+  await waitFor(() => createdPlayers.length >= 2);
+  assert(createdPlayers.length === 2, 'Test 1: Retry creates replacement player for seg 1');
+  const p2 = createdPlayers[1];
+  assert(p2.uri === p1.uri && p2.playCalls === 1, 'Test 1: Retried player uses same seg 1 URI');
 
-  // Finish seg 1 and seg 2 cleanly
+  // Player 2 plays and finishes seg 1 -> must REUSE p2 via replace() for seg 2 (NO 3rd AudioPlayer!)
+  p2.emitStatus({ playing: true, isLoaded: true, error: null });
   p2.emitStatus({ didJustFinish: true });
-  assert(p3.playCalls === 1, 'Test 1: Preloaded seg 2 plays immediately on didJustFinish');
+
+  assert(
+    createdPlayers.length === 2 && p2.replaceCalls === 1,
+    'Test 1: Seg 2 reuses single AudioPlayer via replace() without allocating another AudioTrack'
+  );
+  assert(p2.uri !== p1.uri && p2.playCalls === 2, 'Test 1: Reused player updated URI and called play() for seg 2');
+
   pushTurnComplete();
-  p3.emitStatus({ playing: true, isLoaded: true });
-  p3.emitStatus({ didJustFinish: true });
+  p2.emitStatus({ playing: true, isLoaded: true });
+  p2.emitStatus({ didJustFinish: true });
 
   await sleep(20);
   assert(states[states.length - 1] === 'listening', 'Test 1: Turn ends cleanly in listening state');
   await session.end();
+  assert(p2.removeCalls === 1 && p2.releaseCalls === 1, 'Test 1: end() removes and releases pooled player');
 }
 
 async function testExhaustedRetriesSkipSegmentAndPlayNext() {
@@ -282,6 +306,7 @@ async function testExhaustedRetriesSkipSegmentAndPlayNext() {
 
   // Fail retry 2 via error -> must skip seg 1 and immediately create/play seg 2!
   createdPlayers[2].emitStatus({ playing: false, error: 'AudioTrack init error -12' });
+  assert(createdPlayers[2].releaseCalls === 1, 'Test 2: Released failing player on retry 2');
   assert(createdPlayers.length === 4, 'Test 2: Skipped seg 1 after 2 retries and moved to seg 2');
   const seg2Player = createdPlayers[3];
   assert(seg2Player.uri !== seg1Uri && seg2Player.playCalls === 1, 'Test 2: Seg 2 plays normally');
@@ -321,6 +346,7 @@ async function testWatchdogConservativeAndRestartsMicAfterTurnComplete() {
   await waitFor(() => states[states.length - 1] === 'listening', 500);
 
   assert(states[states.length - 1] === 'listening', 'Test 3: Watchdog transitioned stuck turn to listening');
+  assert(createdPlayers[0].releaseCalls === 1, 'Test 3: Watchdog released stuck player');
   await waitFor(() => speechStarts.length > startsBeforeReply, 600);
   assert(
     speechStarts.length > startsBeforeReply,
@@ -369,7 +395,7 @@ async function testInterruptCancelsRetriesAndWatchdog() {
 }
 
 async function runAll() {
-  await testErrorStatusRetriesAndPreloadsOnlyWhenPlaying();
+  await testSinglePlayerReuseErrorRetryAndRelease();
   await testExhaustedRetriesSkipSegmentAndPlayNext();
   await testWatchdogConservativeAndRestartsMicAfterTurnComplete();
   await testInterruptCancelsRetriesAndWatchdog();
